@@ -52,6 +52,7 @@ from smoothing import shape
 from peaks import band_tops, pixels_of, halo_bbox
 from naming import style_revision
 from coverage_mask import blind_cells, coverage_image, mask_name, pixel_coords, unseen
+import canada
 from steps import select
 
 BUCKET = "https://noaa-mrms-pds.s3.amazonaws.com"
@@ -150,6 +151,22 @@ def _instant(text):
     except (AttributeError, TypeError, ValueError):
         return None
     return when if when.tzinfo is not None else None
+
+
+def canada_block(held, previous):
+    """The manifest's `canada` block (B-345): whether Canada's feed is in the mosaic, read at `canada.WITNESSES`.
+
+    `held` is (when, values, meta) for the newest step the run read; `observedTime` is that step's. A run that
+    read no step, or only one older than the block's own (a step re-read to mend a frame), keeps the last
+    manifest's block, its own time standing, for the app to age, as `write_coverage` does; with none, None.
+    """
+    previous = previous if isinstance(previous, dict) else None
+    before = _instant(previous.get("observedTime")) if previous else None
+    if held is None or (before is not None and held[0] <= before):
+        return previous
+    when, values, meta = held
+    feed, radars = canada.in_mosaic(values, meta)
+    return {"observedTime": when.isoformat().replace("+00:00", "Z"), "inMosaic": feed, "radars": radars}
 
 
 def write_coverage(out, wanted, close_size, held, previous, now=None):
@@ -504,6 +521,13 @@ def main():
     except Exception as e:                                  # noqa: BLE001 - reported, never substituted
         print(f"::error::coverage masks skipped this run: {e}")
         coverage = None
+    # Whether Canada's feed is in the mosaic (B-345), from the same step. A layer of facts, not the screen: a
+    # failure costs the block, and with no block the app does not count Canada's radars.
+    try:
+        canada_seen = canada_block(held, published.get("canada"))
+    except Exception as e:                                  # noqa: BLE001 - reported, never substituted
+        print(f"::error::Canada's feed check skipped this run: {e}")
+        canada_seen = None
 
     manifest = {
         "product": "MRMS MergedReflectivityQCComposite",
@@ -538,6 +562,11 @@ def main():
     # from. Its absence means nothing is known, never that everything is seen.
     if coverage:
         manifest["coverage"] = coverage
+    # Whether Canada's radars are in NOAA's mosaic (B-345), under a key the installed builds ignore: `inMosaic` true
+    # when more than half of `canada.WITNESSES`' radars read covered at `observedTime`, and each witness by its
+    # ECCC id. Its absence means nothing is known, never that Canada is in.
+    if canada_seen:
+        manifest["canada"] = canada_seen
     with open(os.path.join(args.out, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=1)
     print(f"{len(steps)} steps x {len(wanted_cells)} cells: "

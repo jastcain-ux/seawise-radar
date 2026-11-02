@@ -20,6 +20,7 @@ from coverage_mask import (MASK_RULE, NO_COVERAGE_BELOW, blind_cells, coverage_i
                            pixel_coords, unseen)
 from naming import stamp_in
 from prune import named_by, to_remove
+import canada
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 R = 6378137.0        # the Mercator radius the pictures use; any positive value lays the grid out the same way
@@ -507,6 +508,36 @@ class MainTests(unittest.TestCase):
         self.assertEqual(len(manifest["frames"]), 2)
         self.assertIn("::error::coverage masks skipped this run: planted", printed.getvalue(),
                       "a run that lost its masks must say so in its summary")
+
+    def test_the_manifest_says_whether_canadas_feed_is_in_from_the_newest_step(self):
+        # B-345. This grid covers one cell of ours and a degree round it, so no witness point lies on it: nothing
+        # known there reads as Canada out, never in. A run that reads no step keeps the block and its time.
+        self.grids = {"k1": self.a, "k2": self.a}
+        first = self.run_main([(self.T1, "k1"), (self.T2, "k2")])
+        self.assertEqual(first["canada"]["observedTime"], "2026-10-26T15:00:00Z")
+        self.assertIs(first["canada"]["inMosaic"], False)
+        self.assertEqual(sorted(first["canada"]["radars"]), sorted(canada.WITNESSES))
+        second = self.run_main([(self.T1, "k1"), (self.T2, "k2")])
+        self.assertEqual(self.reads, [])
+        self.assertEqual(second["canada"], first["canada"])
+
+    def test_a_failure_in_the_canada_check_costs_the_block_never_the_frames(self):
+        self.grids = {"k1": self.a, "k2": self.a}
+        saved = self.observed.canada.in_mosaic
+
+        def broken(*a, **k):
+            raise RuntimeError("planted")
+        self.observed.canada.in_mosaic = broken
+        printed = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(printed):
+                manifest = self.run_main([(self.T1, "k1"), (self.T2, "k2")])
+        finally:
+            self.observed.canada.in_mosaic = saved
+        self.assertNotIn("canada", manifest, "no block: the app then does not count Canada's radars")
+        self.assertEqual(len(manifest["frames"]), 2)
+        self.assertIn("coverage", manifest)
+        self.assertIn("::error::Canada's feed check skipped this run: planted", printed.getvalue())
 
     def test_a_run_that_mends_an_older_frame_never_turns_the_coverage_back(self):
         self.grids = {"k1": self.a, "k2": self.b}
