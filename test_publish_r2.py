@@ -345,6 +345,17 @@ class NeverBackInTime(unittest.TestCase):
         for key in forecast("20261102T1714Z"):
             self.assertNotIn(key, bucket.objects)
 
+    def test_a_key_nobody_planned_inside_a_held_layer_is_still_an_error(self):
+        class Haunted(FakeBucket):
+            def get_object(self, Bucket, Key):  # after the plan's listing: a key the plan never saw
+                self.objects["b-refc-0015-20261102T1715Z.png"] = b"?"
+                return super().get_object(Bucket, Key)
+        r2 = a_site("20261102T1714Z", "2026-11-02T17:14:05Z")
+        lines = []
+        self.assertEqual(p.publish(Haunted(r2), "b", site(a_site("20261102T1614Z", "2026-11-02T16:14:05Z")),
+                                   log=lines.append, now=NOW), 1)
+        self.assertTrue(any("1 extra" in l for l in lines), lines)
+
     def test_the_lightning_index_never_goes_back(self):
         r2 = dict(BASE, **{"lightning/index.json": json.dumps({"generatedAt": "2026-11-02T17:55:00Z", "cells": [1]}).encode(),
                            "lightning/b.json": b"[1]"})

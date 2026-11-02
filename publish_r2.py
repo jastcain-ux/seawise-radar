@@ -402,7 +402,7 @@ def publish(client, bucket, root, workers=16, log=print, deadline_s=DEADLINE_S, 
     after = remote_files(client, bucket, prefix, ignore)
     wrong = sorted(k for k in local if directory_of(k) not in held and after.get(k) != local[k])
     meant = kept | set(late)
-    extra = sorted(k for k in after if k not in local and k not in meant and directory_of(k) not in held)
+    extra = sorted(k for k in after if k not in local and k not in meant)
     if wrong or extra:
         log(f"::error::R2 check: {len(wrong)} files differ or are missing "
             f"(first {wrong[:3]}), {len(extra)} extra (first {extra[:3]})")
