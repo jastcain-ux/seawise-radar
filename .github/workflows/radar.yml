@@ -27,9 +27,13 @@
 # because git keeps every version of a file that changes every hour.
 #
 # The cache holds exactly the state the run needs and nothing historical. If
-# it is ever evicted the job simply re-renders, which is what it already does
-# for a missing frame — so the failure mode is one slower run, not a broken
-# site. Nothing here is source: the scripts live in git, the pictures do not.
+# it is ever evicted the job re-renders, as it does for a missing frame; but
+# that is more than one slower run (SeaWise C-168, B-346): the measured deploy
+# hands Pages a site with no forecast until deploy-full, and R2's size guard
+# keeps R2's last copy until the site regrows past half the bucket. And a save
+# that fails only warns, so a run can start from an older carry; publish_r2.py
+# and the forecast job's carry check keep that from taking a newer set away
+# (B-331). Nothing here is source: the scripts live in git, the pictures do not.
 #
 # Setup is in ../README.md.
 name: SeaWise radar
@@ -254,8 +258,9 @@ jobs:
     outputs:
       carry-lost: ${{ steps.lost.outputs.lost }}
     steps:
-      # The write token is for the dispatch step alone, which reads GH_TOKEN; kept out of `.git/config`, so the
-      # renderer and its pinned packages never run with it readable (build 7's renderer reader, N-6.1).
+      # The write token is for the dispatch step and the carry checks (B-331) alone, which read GH_TOKEN; kept out
+      # of `.git/config`, so the renderer and its pinned packages never run with it readable (build 7's renderer
+      # reader, N-6.1). The carry checks run Python with -I -S, so no installed package's .pth file runs there.
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -375,13 +380,16 @@ jobs:
       # next run draws the forecast again. R2 still gets this run's site:
       # publish_r2.py never takes R2 back to an older state. A check that cannot
       # ask GitHub counts as landed, and both checks are continue-on-error, so a
-      # broken check can never keep the forecast off Pages.
+      # broken check can never keep the forecast off Pages. The checks hold the
+      # job's write token, so Python runs isolated (-I) and without site (-S): no
+      # installed package's .pth file runs beside it (the promise-check reader's N4).
+      # carry_check.py needs the standard library alone.
       - name: Check the carry landed
         id: carried
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python carry_check.py --repo "${{ github.repository }}" --key "helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}-full"
+        run: python -I -S carry_check.py --repo "${{ github.repository }}" --key "helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}-full"
 
       - name: Carry the frames again, the first carry not found
         if: steps.carried.outputs.found == 'false'
@@ -396,7 +404,7 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python carry_check.py --repo "${{ github.repository }}" --key "helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}-full-again"
+        run: python -I -S carry_check.py --repo "${{ github.repository }}" --key "helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}-full-again"
 
       - name: Keep a new forecast no carry holds off GitHub Pages
         id: lost

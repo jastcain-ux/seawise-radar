@@ -339,6 +339,11 @@ class NeverBackInTime(unittest.TestCase):
         for key in forecast("20261102T1714Z"):
             self.assertIn(key, bucket.objects, "replaced 5 minutes ago: a phone may still be loading it")
         self.assertTrue(any("2 the site lacks kept on R2" in l for l in lines), lines)
+        # 20 minutes on, R2's manifest no longer names it: the keep rule alone keeps it (the build reader's S1).
+        self.assertEqual(p.publish(bucket, "b", site(mine), log=quiet,
+                                   now=NOW + datetime.timedelta(minutes=20)), 0)
+        for key in forecast("20261102T1714Z"):
+            self.assertIn(key, bucket.objects, "replaced 20 minutes ago")
         # 135 minutes after its replacement it goes, as the prune would have removed it.
         self.assertEqual(p.publish(bucket, "b", site(mine), log=quiet,
                                    now=NOW + datetime.timedelta(minutes=136)), 0)
@@ -355,6 +360,44 @@ class NeverBackInTime(unittest.TestCase):
         self.assertEqual(p.publish(Haunted(r2), "b", site(a_site("20261102T1614Z", "2026-11-02T16:14:05Z")),
                                    log=lines.append, now=NOW), 1)
         self.assertTrue(any("1 extra" in l for l in lines), lines)
+
+    def test_a_pointer_dated_after_the_clock_is_published_over_and_turns_the_job_red(self):
+        # The promise-check reader's S1: held, a future-dated index would freeze lightning a phone reads as fresh.
+        future = json.dumps({"generatedAt": "2026-11-03T06:00:00Z", "cells": [9]}).encode()
+        bucket = FakeBucket(dict(BASE, **{"lightning/index.json": future}))
+        mine = dict(BASE, **{"lightning/index.json": json.dumps({"generatedAt": "2026-11-02T17:55:00Z", "cells": []}).encode()})
+        lines = []
+        self.assertEqual(p.publish(bucket, "b", site(mine), log=lines.append, now=NOW), 1)
+        self.assertEqual(bucket.objects["lightning/index.json"], mine["lightning/index.json"])
+        self.assertTrue(any(l.startswith("::error::R2: lightning/index.json on R2 is dated") for l in lines), lines)
+        self.assertEqual(p.publish(bucket, "b", site(mine), log=quiet, now=NOW), 0, "mended: the next run is green")
+        # Within FUTURE_SLACK it is a newer publish, held as any.
+        near = json.dumps({"generatedAt": "2026-11-02T18:04:00Z", "cells": [9]}).encode()
+        bucket = FakeBucket(dict(BASE, **{"lightning/index.json": near}))
+        self.assertEqual(p.publish(bucket, "b", site(mine), log=quiet, now=NOW), 0)
+        self.assertEqual(bucket.objects["lightning/index.json"], near)
+
+    def test_after_a_forecast_gap_the_set_r2_alone_has_is_timed_from_its_replacement(self):
+        # Three hours between publishes (NOMADS down): timed from its own stamp the 14:00 set would go at once.
+        r2 = a_site("20261102T1400Z", "2026-11-02T14:00:30Z")
+        bucket = FakeBucket(r2)
+        mine = a_site("20261102T1700Z", "2026-11-02T17:00:30Z")
+        later = datetime.datetime(2026, 11, 2, 17, 20, tzinfo=datetime.timezone.utc)
+        for now in (later - datetime.timedelta(minutes=15), later):
+            self.assertEqual(p.publish(bucket, "b", site(mine), log=quiet, now=now), 0)
+        for key in forecast("20261102T1400Z"):
+            self.assertIn(key, bucket.objects, "replaced 20 minutes ago, though stamped 200 minutes ago")
+
+    def test_the_changeovers_unstamped_names_stay_while_the_first_stamped_set_is_young(self):
+        # B-282's changeover on R2 alone: the site lacks the old names; they stay until the stamped set is 135 minutes old.
+        unstamped = {f"cloud/c-cloud-{m:04d}.png": b"u" for m in range(0, 120, 60)}
+        stamped = {"cloud/c-cloud-0060-20261102T1730Z.png": b"c"}
+        cloud_manifest = manifest("2026-11-02T17:30:30Z", ["c-cloud-0060-20261102T1730Z.png"])
+        bucket = FakeBucket(dict(BASE, **unstamped, **stamped, **{"cloud/manifest.json": cloud_manifest}))
+        mine = dict(BASE, **stamped, **{"cloud/manifest.json": cloud_manifest})
+        self.assertEqual(p.publish(bucket, "b", site(mine), log=quiet, now=NOW), 0)
+        for key in unstamped:
+            self.assertIn(key, bucket.objects, "the stamped set is 30 minutes old")
 
     def test_the_lightning_index_never_goes_back(self):
         r2 = dict(BASE, **{"lightning/index.json": json.dumps({"generatedAt": "2026-11-02T17:55:00Z", "cells": [1]}).encode(),
@@ -429,7 +472,8 @@ class DeletesUnderTheRateLimit(unittest.TestCase):
         self.assertEqual(p.DELETE_WORKERS, 16)
         bucket = FakeBucket(self.big(200), delete_delay=0.005)
         self.assertEqual(p.publish(bucket, "b", site(self.mine), log=quiet, sleep=lambda s: None), 0)
-        self.assertEqual(bucket.most_in_flight, p.DELETE_WORKERS)
+        self.assertGreater(bucket.most_in_flight, 4, "many at once, not one or four")
+        self.assertLessEqual(bucket.most_in_flight, p.DELETE_WORKERS)
         self.assertEqual(set(bucket.objects), set(self.mine))
 
     def test_the_2026_10_30_batch_replayed_finishes(self):

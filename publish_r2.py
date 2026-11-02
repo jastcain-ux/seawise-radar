@@ -124,6 +124,10 @@ DELETE_TRIES = 6
 DELETE_BACKOFF_S = 0.5
 DELETE_BACKOFF_CAP_S = 8.0
 
+# A pointer on R2 dated this far after the runner's clock is a fault, not a newer
+# publish (guard): runners keep NTP time, and every pointer is stamped by one.
+FUTURE_SLACK = datetime.timedelta(minutes=5)
+
 # R2's answers that mean "slower", not "no".
 THROTTLED = {"ServiceUnavailable", "SlowDown", "TooManyRequests", "RequestLimitExceeded",
              "Throttling", "ThrottlingException"}
@@ -308,8 +312,14 @@ def guard(client, bucket, root, local, remote, deletes, now, log, prefix=""):
     judged on the site's names and R2's together, would remove it, with what
     R2's manifest names kept for this publish beside what the site's names. A
     pointer whose time cannot be read on either side is published as before.
+
+    A pointer R2 holds dated more than FUTURE_SLACK after `now` is no newer
+    state but a fault (a clock, or a hand or a test writing to the bucket): held,
+    it would keep that layer up until the clock caught it, lightning aged by
+    that very time on a phone (the promise-check reader's S1). It is published
+    over, and named in the third value returned, which turns the job red.
     """
-    held, local_named, remote_named = set(), {}, {}
+    held, local_named, remote_named, faults = set(), {}, {}, []
     for key in sorted(k for k in local if is_pointer(k)):
         directory = directory_of(key)
         mine = read_local(root, key, prefix)
@@ -323,6 +333,10 @@ def guard(client, bucket, root, local, remote, deletes, now, log, prefix=""):
         r2_time, site_time = generated_at(theirs), generated_at(mine)
         if r2_time is None or site_time is None:
             log(f"::warning::R2: {key}: no generatedAt to compare on one side; published as before")
+        elif r2_time > now + FUTURE_SLACK:
+            faults.append(key)
+            log(f"::error::R2: {key} on R2 is dated {r2_time:%Y-%m-%d %H:%M:%SZ}, after this runner's clock "
+                f"({now:%H:%M:%SZ}): not a newer publish; published over it (SeaWise B-331)")
         elif r2_time > site_time:
             held.add(directory)
             log(f"::warning::R2: {key} on R2 is newer than this site's ({r2_time:%H:%M:%SZ} against "
@@ -347,7 +361,7 @@ def guard(client, bucket, root, local, remote, deletes, now, log, prefix=""):
         removable = set(to_remove(names, keep, now, grace, from_replacement=from_replacement,
                                   unstamped_as_old_as_stamped=unstamped_as_old))
         kept.update(k for k in keys if k[n:] not in removable)
-    return held, kept
+    return held, kept, faults
 
 
 def run_all(action, client, bucket, root, keys, workers, deadline, what, prefix=""):
@@ -388,8 +402,8 @@ def publish(client, bucket, root, workers=16, log=print, deadline_s=DEADLINE_S, 
         log(f"::error::R2: refusing to publish {root}: {reason}; nothing changed")
         return 1
     frames, pointers, deletes = plan(local, remote)
-    held, kept = guard(client, bucket, root, local, remote, deletes,
-                       now or datetime.datetime.now(datetime.timezone.utc), log, prefix)
+    held, kept, faults = guard(client, bucket, root, local, remote, deletes,
+                               now or datetime.datetime.now(datetime.timezone.utc), log, prefix)
     frames = [k for k in frames if directory_of(k) not in held]
     pointers = [k for k in pointers if directory_of(k) not in held]
     deletes = [k for k in deletes if k not in kept]
@@ -418,7 +432,7 @@ def publish(client, bucket, root, workers=16, log=print, deadline_s=DEADLINE_S, 
             f"them, {len(kept)} files the site lacks kept and {len(late)} deletes left for the next run")
     else:
         log(f"R2 check: the bucket holds this run's {len(local)} files exactly")
-    return 0
+    return 1 if faults else 0
 
 
 SECRETS = ("R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY")

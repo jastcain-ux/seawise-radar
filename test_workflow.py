@@ -302,7 +302,7 @@ class WorkflowReplayTests(unittest.TestCase):
         first, again = steps[1], steps[3]
         for step in (first, again):
             self.assertIn("continue-on-error: true", step["text"], "a broken check never holds the forecast back")
-            self.assertIn("python carry_check.py", step["text"])
+            self.assertIn("python -I -S carry_check.py", step["text"], "the token never meets a package's .pth")
         self.assertIn('--key "helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}-full"', first["text"])
         self.assertIn("key: helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}-full-again", steps[2]["text"])
         self.assertIn('--key "helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}-full-again"', again["text"])
