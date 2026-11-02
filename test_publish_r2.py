@@ -155,19 +155,38 @@ class PublishSafety(unittest.TestCase):
         self.assertEqual(p.publish(bucket, "b", site(files), log=quiet), 1)
         self.assertEqual(bucket.calls, [])
 
-    def test_a_site_far_smaller_than_the_bucket_is_refused(self):
-        many = {f"observed/x-{i:04d}.png": b"x" for i in range(200)}
-        bucket = FakeBucket(dict(BASE, **many))
-        self.assertEqual(p.publish(bucket, "b", site(BASE), log=quiet), 1)
-        self.assertEqual(bucket.calls, [])
+    def test_a_site_far_smaller_than_the_bucket_still_publishes_and_takes_nothing_the_keep_rule_keeps(self):
+        # Until batch 13 a site under half the bucket was refused whole (B-346). The keep rule makes it safe: the
+        # bucket's measured frames younger than 180 minutes stay, though the site lacks them.
+        young = {f"observed/n-20261102T{h:02d}{m:02d}Z-r1.png": b"x" for h in (16, 17) for m in range(0, 60, 1)}
+        old = {f"observed/n-20261102T{h:02d}{m:02d}Z-r1.png": b"x" for h in (13, 14) for m in range(0, 60, 10)}
+        mine = dict(BASE, **{"observed/manifest.json": json.dumps({
+            "generatedAt": "2026-11-02T17:55:00Z", "frames": [{"image": "n-20261102T1750Z-r1.png"}]}).encode(),
+            "observed/n-20261102T1750Z-r1.png": b"new"})
+        bucket = FakeBucket(dict(BASE, **young, **old))
+        self.assertGreater(len(bucket.objects), 2 * len(mine))
+        self.assertEqual(p.publish(bucket, "b", site(mine), log=quiet, now=NOW), 0)
+        self.assertTrue(set(young) <= set(bucket.objects), "younger than 180 minutes: kept for a phone")
+        self.assertFalse(set(old) & set(bucket.objects), "past 180 minutes: gone, as the prune would")
 
-    def test_a_layer_missing_from_the_site_is_dropped_as_pages_drops_it(self):
+    def test_a_layer_missing_from_the_site_is_held_as_r2_has_it(self):
+        # B-346, replacing "dropped as Pages drops it": no step deletes a layer's folder, so a missing one means a
+        # site regrowing from an empty restore, and Pages keeps its last whole site too (site_check.py).
         wind = {f"wind/c-wind-{i:04d}.png": b"w" for i in range(150)}
-        bucket = FakeBucket(dict(BASE, **wind))
+        bucket = FakeBucket(dict(BASE, **wind, **{"wind/manifest.json": b'{"generatedAt": "2026-11-02T20:00:00Z"}'}))
         files = dict(BASE, **{f"observed/n-{i:04d}.png": b"m" for i in range(150)})
-        self.assertEqual(p.publish(bucket, "b", site(files), log=quiet), 0)
-        self.assertFalse(any(k.startswith("wind/") for k in bucket.objects))
-        self.assertEqual(set(bucket.objects), set(files))
+        logged = []
+        self.assertEqual(p.publish(bucket, "b", site(files), log=logged.append), 0)
+        self.assertTrue(set(wind) | {"wind/manifest.json"} <= set(bucket.objects))
+        self.assertFalse(any(c[1].startswith("wind/") for c in bucket.calls))
+        self.assertTrue(any("::warning::" in m and "wind/manifest.json" in m and "B-346" in m for m in logged))
+        self.assertTrue(set(files) <= set(bucket.objects))
+
+    def test_a_folder_r2_holds_with_no_pointer_anywhere_still_goes(self):
+        # Only a layer, a folder R2 holds a pointer for, is held: stray files elsewhere still go as before.
+        bucket = FakeBucket(dict(BASE, **{"old/x.png": b"x", "old/y.png": b"y"}))
+        self.assertEqual(p.publish(bucket, "b", site(BASE), log=quiet), 0)
+        self.assertEqual(set(bucket.objects), set(BASE))
 
     def test_after_a_gap_every_measured_name_changes_and_it_still_publishes(self):
         old = {f"observed/n-0{i:03d}.png": b"old%d" % i for i in range(200)}
@@ -261,11 +280,15 @@ class PrefixTests(unittest.TestCase):
         for key in self.REGIONAL:
             self.assertIn(key, bucket.objects)
 
-    def test_without_the_ignore_the_main_publish_would_delete_the_tier(self):
-        # The reason the ignore exists: pinned so a dropped flag shows up as a failed test, not a 404 on a phone.
+    def test_without_the_ignore_the_main_publish_would_hold_the_tier_and_warn_every_run(self):
+        # The reason the ignore exists: pinned so a dropped flag shows up as a failed test. Until batch 13 the main
+        # publish deleted the tier (a 404 on a phone); since B-346 a layer the site lacks is held, so the tier stays,
+        # but every main publish would warn of it as a site regrowing from nothing.
         bucket = FakeBucket({**BASE, **self.REGIONAL})
-        p.publish(bucket, "b", site(BASE), log=lambda *_: None)
-        self.assertEqual(sorted(c[1] for c in bucket.calls if c[0] == "delete"), sorted(self.REGIONAL))
+        logged = []
+        p.publish(bucket, "b", site(BASE), log=logged.append)
+        self.assertEqual([c for c in bucket.calls if c[0] == "delete"], [])
+        self.assertTrue(any("forecast-regional/manifest.json" in m and "B-346" in m for m in logged))
 
     def test_a_prefixed_site_needs_only_its_own_manifest(self):
         bucket = FakeBucket(BASE)
@@ -457,6 +480,107 @@ class NeverBackInTime(unittest.TestCase):
         self.assertEqual(p.publish(bucket, "b", site(mine), log=quiet, now=NOW), 0)
         for key in unstamped:
             self.assertNotIn(key, bucket.objects)
+
+
+class AnEmptyRestore(unittest.TestCase):
+    """B-346: a run whose cache restore found nothing starts from an empty `public/`, and regrows."""
+
+    WHEN = datetime.datetime(2026, 11, 2, 21, 6, tzinfo=datetime.timezone.utc)
+
+    def bucket(self):
+        """R2 as a whole site left it at 21:00Z: a forecast set, its predecessor, measured, nowcast, cloud, wind."""
+        objects = {
+            "manifest.json": json.dumps({"generatedAt": "2026-11-02T20:10:00Z",
+                                         "frames": [{"image": "a-refc-0015-20261102T2010Z.png"}]}).encode(),
+            "a-refc-0015-20261102T2010Z.png": b"forecast new",
+            "a-refc-0015-20261102T1910Z.png": b"forecast before",
+            "observed/manifest.json": json.dumps({"generatedAt": "2026-11-02T20:52:00Z",
+                                                  "frames": [{"image": "n-20261102T2040Z-r1.png"}]}).encode(),
+            "observed/n-20261102T2040Z-r1.png": b"measured 20:40",
+            "nowcast/manifest.json": json.dumps({"generatedAt": "2026-11-02T20:55:00Z",
+                                                 "frames": [{"image": "n-20261102T2055Z.png"}]}).encode(),
+            "nowcast/n-20261102T2055Z.png": b"nowcast",
+            "cloud/manifest.json": json.dumps({"generatedAt": "2026-11-02T20:12:00Z",
+                                               "frames": [{"image": "c-cloud-0015-20261102T2010Z.png"}]}).encode(),
+            "cloud/c-cloud-0015-20261102T2010Z.png": b"cloud",
+            "wind/manifest.json": json.dumps({"generatedAt": "2026-11-02T20:12:00Z",
+                                              "frames": [{"image": "c-wind-0015-20261102T2010Z.png"}]}).encode(),
+            "wind/c-wind-0015-20261102T2010Z.png": b"wind",
+            "lightning/index.json": json.dumps({"generatedAt": "2026-11-02T20:52:00Z", "cells": []}).encode(),
+            "lightning/a.json": b"[]",
+        }
+        return FakeBucket(objects)
+
+    def measured_site(self):
+        """The measured job's site that run: the window redrawn, lightning, nothing else."""
+        return {
+            "observed/manifest.json": json.dumps({"generatedAt": "2026-11-02T21:05:00Z",
+                                                  "frames": [{"image": "n-20261102T2040Z-r1.png"},
+                                                             {"image": "n-20261102T2100Z-r1.png"}]}).encode(),
+            "observed/n-20261102T2040Z-r1.png": b"measured 20:40",
+            "observed/n-20261102T2100Z-r1.png": b"measured 21:00",
+            "lightning/index.json": json.dumps({"generatedAt": "2026-11-02T21:05:00Z", "cells": []}).encode(),
+            "lightning/b.json": b"[]",
+        }
+
+    def test_the_measured_copy_lands_at_once_and_holds_every_layer_it_lacks(self):
+        bucket = self.bucket()
+        before = dict(bucket.objects)
+        logged = []
+        self.assertEqual(p.publish(bucket, "b", site(self.measured_site()), log=logged.append, now=self.WHEN), 0)
+        self.assertEqual(bucket.objects["observed/n-20261102T2100Z-r1.png"], b"measured 21:00", "the new frame")
+        self.assertIn(b"21:05", bucket.objects["observed/manifest.json"])
+        for key in ("manifest.json", "a-refc-0015-20261102T2010Z.png", "a-refc-0015-20261102T1910Z.png",
+                    "nowcast/manifest.json", "nowcast/n-20261102T2055Z.png", "cloud/manifest.json",
+                    "cloud/c-cloud-0015-20261102T2010Z.png", "wind/manifest.json", "wind/c-wind-0015-20261102T2010Z.png"):
+            self.assertEqual(bucket.objects.get(key), before[key], key)
+        held = [m for m in logged if "B-346" in m]
+        self.assertEqual(len(held), 4, "the forecast, nowcast, cloud and wind, each said once")
+        self.assertTrue(any("R2 check: the bucket holds this run's" in m for m in logged))
+
+    def test_before_batch_13_the_same_publish_was_refused(self):
+        # The rule this replaces, as it stood: the forecast's manifest required. Refused, R2 held whole, its
+        # measured frames aging toward the 30 minutes a phone throws them away at.
+        bucket = self.bucket()
+        local = {k: hashlib.md5(v).hexdigest() for k, v in self.measured_site().items()}
+        self.assertIsNotNone(p.check_site(local, ("manifest.json", "observed/manifest.json")))
+        self.assertIsNone(p.check_site(local))
+        self.assertEqual(p.publish(bucket, "b", site(self.measured_site()), log=quiet, now=self.WHEN), 0)
+
+    def test_the_full_copy_once_the_forecast_is_drawn_replaces_it_and_keeps_the_sets_phones_may_hold(self):
+        bucket = self.bucket()
+        p.publish(bucket, "b", site(self.measured_site()), log=quiet, now=self.WHEN)
+        full = dict(self.measured_site(), **{
+            "manifest.json": json.dumps({"generatedAt": "2026-11-02T21:12:00Z",
+                                         "frames": [{"image": "a-refc-0015-20261102T2112Z.png"}]}).encode(),
+            "a-refc-0015-20261102T2112Z.png": b"forecast redrawn",
+            "nowcast/manifest.json": json.dumps({"generatedAt": "2026-11-02T21:08:00Z",
+                                                 "frames": [{"image": "n-20261102T2108Z.png"}]}).encode(),
+            "nowcast/n-20261102T2108Z.png": b"nowcast new",
+            "cloud/manifest.json": json.dumps({"generatedAt": "2026-11-02T21:13:00Z",
+                                               "frames": [{"image": "c-cloud-0015-20261102T2112Z.png"}]}).encode(),
+            "cloud/c-cloud-0015-20261102T2112Z.png": b"cloud new",
+            "wind/manifest.json": json.dumps({"generatedAt": "2026-11-02T21:13:00Z",
+                                              "frames": [{"image": "c-wind-0015-20261102T2112Z.png"}]}).encode(),
+            "wind/c-wind-0015-20261102T2112Z.png": b"wind new",
+        })
+        logged = []
+        later = self.WHEN + datetime.timedelta(minutes=15)
+        self.assertEqual(p.publish(bucket, "b", site(full), log=logged.append, now=later), 0)
+        self.assertIn(b"21:12", bucket.objects["manifest.json"])
+        for key in ("a-refc-0015-20261102T2010Z.png", "cloud/c-cloud-0015-20261102T2010Z.png",
+                    "wind/c-wind-0015-20261102T2010Z.png", "nowcast/n-20261102T2055Z.png"):
+            self.assertIn(key, bucket.objects, f"{key}: a phone may still hold the manifest naming it")
+        self.assertFalse(any("B-346" in m for m in logged), "nothing held once the site is whole")
+
+    def test_a_cold_site_with_no_forecast_for_hours_never_takes_r2s(self):
+        # NOMADS down through the empty restore: run after run the site lacks the forecast, cloud and wind.
+        bucket = self.bucket()
+        for minutes in (0, 15, 30, 45, 60, 120, 240):
+            p.publish(bucket, "b", site(self.measured_site()), log=quiet,
+                      now=self.WHEN + datetime.timedelta(minutes=minutes))
+        for key in ("manifest.json", "a-refc-0015-20261102T2010Z.png", "cloud/manifest.json", "wind/manifest.json"):
+            self.assertIn(key, bucket.objects, key)
 
 
 class DeletesUnderTheRateLimit(unittest.TestCase):

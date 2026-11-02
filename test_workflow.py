@@ -105,7 +105,8 @@ class NowcastJobTests(unittest.TestCase):
         self.assertIsNotNone(full["if"], "with no if, a failed nowcast job would skip this deploy")
         for part in ("!cancelled()", "needs.forecast.result == 'success'",
                      "needs.deploy-measured.result == 'success'", "needs.deploy-measured.result == 'failure'",
-                     "needs.forecast.outputs.carry-lost != 'true'"):
+                     "needs.deploy-measured.result == 'skipped'", "needs.forecast.outputs.carry-lost != 'true'",
+                     "needs.forecast.outputs.whole != 'false'"):
             self.assertIn(part, full["if"])
 
     def test_r2_gets_the_nowcast_between_the_measured_and_the_full_copies(self):
@@ -283,6 +284,61 @@ class WorkflowReplayTests(unittest.TestCase):
         got = replay(self.jobs, ends={"forecast": "failure"})
         self.assertEqual((got["deploy-full"], got["r2-full"]), ("skipped", "skipped"))
 
+    def test_an_empty_restore_keeps_the_measured_site_off_pages_and_the_whole_full_site_mends_it(self):
+        # B-346: the measured site lacks the forecast, cloud, wind and nowcast; the full site has them all.
+        got = replay(self.jobs, outputs={"measured": {"whole": "false"}, "forecast": {"whole": "true"}})
+        self.assertEqual(got["deploy-measured"], "skipped", "Pages keeps its last whole site")
+        self.assertEqual((got["r2-measured"], got["nowcast"], got["forecast"]), ("success",) * 3)
+        self.assertEqual((got["deploy-full"], got["r2-full"]), ("success", "success"))
+
+    def test_a_full_site_still_lacking_a_layer_never_goes_to_pages(self):
+        # B-346 with NOMADS down: no forecast drawn, so the full site lacks it too, run after run.
+        got = replay(self.jobs, outputs={"measured": {"whole": "false"}, "forecast": {"whole": "false"}})
+        self.assertEqual((got["deploy-measured"], got["deploy-full"]), ("skipped", "skipped"))
+        self.assertEqual((got["r2-measured"], got["r2-nowcast"], got["r2-full"]), ("success",) * 3,
+                         "publish_r2.py holds the layers it lacks")
+
+    def test_a_site_check_that_broke_never_holds_pages_back(self):
+        for broken in ("", "unknown"):
+            got = replay(self.jobs, outputs={"measured": {"whole": broken}, "forecast": {"whole": broken}})
+            self.assertEqual((got["deploy-measured"], got["deploy-full"]), ("success", "success"), repr(broken))
+
+    def test_before_batch_13_an_empty_restore_reached_pages(self):
+        # The conditions before B-346, replayed the same way: both deploys ran whatever the site lacked.
+        old = dict(self.jobs, **{"deploy-measured": dict(self.jobs["deploy-measured"], **{"if": None})})
+        got = replay(old, outputs={"measured": {"whole": "false"}})
+        self.assertEqual(got["deploy-measured"], "success")
+
+    def site_check_of(self, job):
+        steps = steps_of(self.jobs[job]["text"])
+        return steps, [s["name"] for s in steps]
+
+    def test_each_pages_artifact_is_checked_first_and_the_check_never_fails_the_job(self):
+        for job, publish in (("measured", "Publish the measured half"), ("forecast", "Publish everything")):
+            steps, names = self.site_check_of(job)
+            check = steps[names.index("Check the site is whole")]
+            self.assertEqual(names.index("Check the site is whole") + 1, names.index(publish), job)
+            self.assertEqual(check.get("id"), "whole", job)
+            self.assertIn("continue-on-error: true", check["text"], job)
+            self.assertIn("python -I -S site_check.py --dir public", check["text"], job)
+            self.assertIn("whole: ${{ steps.whole.outputs.whole }}", self.jobs[job]["text"], job)
+        self.assertEqual(self.jobs["deploy-measured"]["if"], "needs.measured.outputs.whole != 'false'")
+
+    def test_an_empty_restore_is_said_in_the_runs_summary(self):
+        steps, names = self.site_check_of("measured")
+        restore = steps[names.index("Restore the published frames")]
+        self.assertEqual(restore.get("id"), "restore")
+        said = steps[names.index("Say so when the restore found nothing")]
+        self.assertEqual(said["if"], "steps.restore.outputs.cache-matched-key == ''")
+        self.assertIn("::warning::", said["text"])
+        self.assertIn("B-346", said["text"])
+        self.assertLess(names.index("Restore the published frames"), names.index("Say so when the restore found nothing"))
+
+    def test_the_measured_job_runs_the_new_modules_tests(self):
+        line = next(l for l in self.jobs["measured"]["text"].split("\n") if "python -m unittest" in l)
+        for module in ("test_site_check", "test_canada"):
+            self.assertIn(module, line.split())
+
     def test_a_failed_measured_job_publishes_nothing(self):
         got = replay(self.jobs, ends={"measured": "failure"})
         self.assertEqual({n for n, r in got.items() if r != "skipped"}, {"measured"})
@@ -298,7 +354,8 @@ class WorkflowReplayTests(unittest.TestCase):
         self.assertEqual([s["name"] for s in steps],
                          ["Carry the frames to the next run", "Check the carry landed",
                           "Carry the frames again, the first carry not found", "Check the second carry landed",
-                          "Keep a new forecast no carry holds off GitHub Pages", "Publish everything"])
+                          "Keep a new forecast no carry holds off GitHub Pages", "Check the site is whole",
+                          "Publish everything"])
         first, again = steps[1], steps[3]
         for step in (first, again):
             self.assertIn("continue-on-error: true", step["text"], "a broken check never holds the forecast back")

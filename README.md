@@ -147,6 +147,18 @@ stops naming stays under `coverage.replaced` for 70 minutes, for a phone still
 on the last manifest. The app's rain reading is to answer "inconclusive", never
 "dry", where one is painted.
 
+**Whether Canada's feed is in** (`canada.py`, SeaWise B-345). The app counts
+Canada's radars as seeing the water within 145 km of them (B-341), but MRMS
+lost their feed for five months in 2023, and in such an outage water near the
+border stays inside a NOAA radar's 460 km reach, so no mask catches it. Each
+run reads 263 witness points on the newest step: water near eight Canadian
+radars, more than 500 km from every NOAA radar, which only a Canadian radar can
+mark covered. A radar is present when half its points or more read covered; the
+feed is in when more than half the eight are. The manifest says so under
+`canada` (`observedTime`, `inMosaic`, and each witness by its ECCC id), a key the
+installed builds ignore; with no block nothing is known. On NOAA's own files it
+read out at four moments inside the 2023 outage and in at four outside it.
+
 ## publish_r2.py — the copy in Cloudflare R2
 
 Since 2026-10-04 (SeaWise D-199) every run also copies both sites it gives
@@ -168,12 +180,20 @@ address from 1.1; GitHub Pages keeps publishing for every older build.
   is the MD5 of a single-part upload), never by size or time.
 - **The check:** after each publish the bucket is listed again and must hold
   exactly the run's files.
-- **Safety:** it refuses a directory without `manifest.json` and
-  `observed/manifest.json`, and, once the bucket holds 100 objects or more, one
-  with under half as many files as the bucket. (Never a share of deletes: after a
-  gap of a few hours nearly half the names change, and that publish must go
-  through. And a layer missing from the site, its step having failed, is dropped
-  from R2 as Pages drops it.)
+- **Safety:** it refuses a directory without `observed/manifest.json`. It never
+  takes R2 back in time (SeaWise B-331): a layer whose pointer R2 holds newer is
+  left as R2 has it, and a delete goes only where the prune's keep rule, judged
+  on R2's own listing, would remove it. A layer the site lacks, R2 holding its
+  pointer, is held as R2 has it (SeaWise B-346): no step deletes a layer's
+  folder, so that happens only while a site regrows after a cache restore that
+  found nothing, and R2 then takes the new measured frames at once and keeps its
+  last forecast, cloud, wind and nowcast until the site has its own. (Until
+  batch 13 it refused a site without the forecast's `manifest.json`, or under
+  half the bucket's files, which held all of R2 for about an hour after a cache
+  loss; and a layer the site lacked was dropped.)
+- **GitHub Pages** takes whole sites, so before each Pages deploy
+  `site_check.py` asks whether the site holds every layer's pointer; one that
+  does not is not deployed, and Pages keeps its last whole site (SeaWise B-346).
 - **Deletes** are one `DeleteObject` per key: free on R2, and no body checksum.
 - **Secrets:** `R2_ENDPOINT` (the account's S3 endpoint,
   `https://<account id>.r2.cloudflarestorage.com`, with no bucket on the end),

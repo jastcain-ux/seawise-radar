@@ -47,8 +47,22 @@ loading. So, layer by layer (each directory with a pointer of its own):
     lost it, is kept on R2 for the same 135 minutes from its replacement as a
     set the cache had.
 
-A directory the site lacks whole (a layer whose step failed) still goes, as
-Pages drops it; a directory with no keep rule (`lightning/`) deletes as before.
+  - **A layer the site lacks is held (SeaWise B-346).** Where R2 holds a
+    layer's pointer and the site does not, that layer is left exactly as R2
+    has it. No step deletes a layer's folder, so in a run that restored a
+    carry every layer is there; one is missing only while a site regrows from
+    an empty restore (the cache down or evicted), when the measured stage has
+    no forecast, cloud, wind or nowcast yet, or a forecast job could not draw
+    them. Until batch 13 that layer went, as Pages dropped it, and a guard
+    refused any site under half the bucket's files, which held all of R2,
+    measured frames included, for about an hour while the carry regrew. The
+    keep rule above makes a smaller site safe, so that guard is gone: R2 gets
+    the measured frames at once, and keeps its last forecast, cloud, wind and
+    nowcast until the site has its own. Pages keeps its last whole site the
+    same way (site_check.py).
+
+A directory with no keep rule (`lightning/`) deletes as before, while the site
+holds its pointer.
 
 **A throttled delete waits, and a late delete is not a fault (SeaWise B-332).**
 R2 answered one key of a batch of 770 deletes, 16 at a time, with "Reduce your
@@ -91,18 +105,12 @@ FRAME_CACHE = "public, max-age=600"
 # into an empty bucket, may need two or three runs to fill it, which is fine.
 DEADLINE_S = 120
 
-# Without these the directory is not a whole site.
-REQUIRED = ("manifest.json", "observed/manifest.json")
-
-# A bucket this size or more is guarded against a directory that is plainly not
-# the site: under half as many files as the bucket holds. Never a share of
-# deletes: after a gap of a few hours every measured and nowcast name changes,
-# nearly half the bucket, and that publish must go through. And never a missing
-# layer folder: a layer whose step failed is missing from the site Pages gets
-# too, and R2 drops it the same way rather than keep an old wind or cloud picture
-# (the cloud layer has no age check in the app, SeaWise B-123) or refuse the
-# whole publish and let the lightning index age.
-GUARD_FROM = 100
+# Without this the directory is no site at all: the measured job always writes it, and a measured job that
+# cannot fails the run. Every other layer may be missing while a site regrows from an empty restore; R2 then holds
+# it as it has it (guard, B-346). Until batch 13 the forecast's `manifest.json` was required too, and a guard
+# refused a site under half the bucket's files (GUARD_FROM, 100 files and up): together they held all of R2 for
+# about an hour after a cache loss, the newest measured frames included.
+REQUIRED = ("observed/manifest.json",)
 
 # The prune's keep rule for each directory, as the workflows run prune.py there:
 # (--keep-newer-than, --from-replacement, --unstamped-as-old-as-stamped). One
@@ -227,13 +235,15 @@ def plan(local, remote):
     return frames, pointers, deletes
 
 
-def check_site(local, remote, required=REQUIRED):
-    """Refuse a directory that is not a whole site. Returns a reason, or None."""
+def check_site(local, required=REQUIRED):
+    """Refuse a directory that is no site at all. Returns a reason, or None.
+
+    Its size against the bucket is no longer judged (B-346): a site that lacks a layer has it held (`guard`),
+    and a delete elsewhere takes only what the prune's keep rule would, judged on R2's own listing (B-331).
+    """
     missing = [k for k in required if k not in local]
     if missing:
         return f"the site lacks {', '.join(missing)}"
-    if len(remote) >= GUARD_FROM and len(local) < len(remote) / 2:
-        return f"it holds {len(local)} files against the bucket's {len(remote)}"
     return None
 
 
@@ -304,7 +314,10 @@ def delete_all(client, bucket, keys, workers, deadline, sleep=time.sleep):
 
 
 def guard(client, bucket, root, local, remote, deletes, now, log, prefix=""):
-    """B-331's two rules: (directories left as R2 has them, keys the site lacks that stay).
+    """B-331's two rules and B-346's: (directories left as R2 has them, keys the site lacks that stay, faults).
+
+    A directory whose pointer R2 holds and the site lacks is held whole (B-346): nothing in it is put or
+    deleted, so a site regrowing from an empty restore never takes R2's last forecast, cloud, wind or nowcast.
 
     Reads R2's copy of every pointer the site would replace. A directory whose
     pointer R2 holds newer than the site's is held: nothing in it is put or
@@ -320,6 +333,10 @@ def guard(client, bucket, root, local, remote, deletes, now, log, prefix=""):
     over, and named in the third value returned, which turns the job red.
     """
     held, local_named, remote_named, faults = set(), {}, {}, []
+    for key in sorted(k for k in remote if is_pointer(k) and k not in local):
+        held.add(directory_of(key))
+        log(f"::warning::R2: this site lacks {key}: that layer is left as R2 has it until a site holds its own "
+            f"(SeaWise B-346)")
     for key in sorted(k for k in local if is_pointer(k)):
         directory = directory_of(key)
         mine = read_local(root, key, prefix)
@@ -397,7 +414,7 @@ def publish(client, bucket, root, workers=16, log=print, deadline_s=DEADLINE_S, 
     local = {prefix + k: v for k, v in local_files(root).items()}
     remote = remote_files(client, bucket, prefix, ignore)
     required = tuple(prefix + "manifest.json" for _ in [0]) if prefix else REQUIRED
-    reason = check_site(local, remote, required)
+    reason = check_site(local, required)
     if reason:
         log(f"::error::R2: refusing to publish {root}: {reason}; nothing changed")
         return 1

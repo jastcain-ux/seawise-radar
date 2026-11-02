@@ -28,12 +28,16 @@
 #
 # The cache holds exactly the state the run needs and nothing historical. If
 # it is ever evicted the job re-renders, as it does for a missing frame; but
-# that is more than one slower run (SeaWise C-168, B-346): the measured deploy
-# hands Pages a site with no forecast until deploy-full, and R2's size guard
-# keeps R2's last copy until the site regrows past half the bucket. And a save
-# that fails only warns, so a run can start from an older carry; publish_r2.py
-# and the forecast job's carry check keep that from taking a newer set away
-# (B-331). Nothing here is source: the scripts live in git, the pictures do not.
+# that is more than one slower run (SeaWise C-168). Until batch 13 (B-346) the
+# measured deploy handed Pages a site with no forecast until deploy-full, and
+# R2's size guard held R2's last copy, measured frames included, until the
+# site regrew past half the bucket. Now a site missing any layer is never
+# deployed to Pages (site_check.py; Pages keeps its last whole site), and R2
+# takes what the site has and holds every layer it lacks (publish_r2.py). And a
+# save that fails only warns, so a run can start from an older carry;
+# publish_r2.py and the forecast job's carry check keep that from taking a
+# newer set away (B-331). Nothing here is source: the scripts live in git, the
+# pictures do not.
 #
 # Setup is in ../README.md.
 name: SeaWise radar
@@ -86,6 +90,9 @@ jobs:
   measured:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    # "false" when this run's site lacks a layer (B-346): deploy-measured then leaves Pages its last whole site.
+    outputs:
+      whole: ${{ steps.whole.outputs.whole }}
     steps:
       - uses: actions/checkout@v4
 
@@ -103,16 +110,23 @@ jobs:
       # GitHub evicts these least-recently-used against its own 10 GB
       # allowance, so the history bounds itself instead of accumulating.
       - name: Restore the published frames
+        id: restore
         uses: actions/cache/restore@v4
         with:
           path: public
           key: helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: helmcast-radar-
 
+      # Said in the run's summary, so an empty restore is seen when it happens (B-346); the site checks before each
+      # Pages deploy and publish_r2.py act on what the site holds, not on this.
+      - name: Say so when the restore found nothing
+        if: steps.restore.outputs.cache-matched-key == ''
+        run: echo "::warning::the cache restore found no carry; this run starts from nothing. Pages keeps its last whole site until a site holds every layer; R2 takes the measured frames and holds the rest (SeaWise B-346)"
+
       # Measured radar, every run. Cheap: one or two new frames per run,
       # about 1.5 MB in and 400 KB out each.
       - name: Unit tests for the renderer maths
-        run: python -m unittest test_cells test_nowcast test_render test_steps test_gate test_prune test_workflow test_coverage_mask test_carry_check
+        run: python -m unittest test_cells test_nowcast test_render test_steps test_gate test_prune test_workflow test_coverage_mask test_carry_check test_site_check test_canada
 
       - name: Render measured frames
         run: python observed.py --out public/observed
@@ -163,6 +177,15 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+      # A site missing a layer is never handed to Pages (B-346): after an empty
+      # restore this site has no forecast, cloud, wind or nowcast yet. The
+      # artifact is still packed, for r2-measured, which holds what it lacks.
+      # Python runs isolated (-I) and without site (-S), as the carry check.
+      - name: Check the site is whole
+        id: whole
+        continue-on-error: true
+        run: python -I -S site_check.py --dir public
+
       - name: Publish the measured half
         uses: actions/upload-pages-artifact@v3
         with:
@@ -171,6 +194,9 @@ jobs:
 
   deploy-measured:
     needs: measured
+    # Not when the site lacks a layer (B-346): Pages keeps its last whole site, and deploy-full mends it once a
+    # site is whole. "!= 'false'", so a check that broke never holds Pages back.
+    if: needs.measured.outputs.whole != 'false'
     runs-on: ubuntu-24.04
     environment:
       name: github-pages
@@ -257,6 +283,8 @@ jobs:
     # deploy-full then keeps it off GitHub Pages.
     outputs:
       carry-lost: ${{ steps.lost.outputs.lost }}
+      # "false" when this run's full site lacks a layer (B-346): deploy-full then leaves Pages its last whole site.
+      whole: ${{ steps.whole.outputs.whole }}
     steps:
       # The write token is for the dispatch step and the carry checks (B-331) alone, which read GH_TOKEN; kept out
       # of `.git/config`, so the renderer and its pinned packages never run with it readable (build 7's renderer
@@ -413,6 +441,14 @@ jobs:
           echo "::error::Neither carry of this run's new forecast landed: GitHub Pages keeps its site until the next run draws the forecast again; R2 gets it now (SeaWise B-331)"
           echo "lost=true" >> "$GITHUB_OUTPUT"
 
+      # The same check as the measured job's (B-346): a full site still lacking
+      # a layer (the forecast, wind or cloud not drawn since an empty restore,
+      # NOMADS down) never goes to Pages.
+      - name: Check the site is whole
+        id: whole
+        continue-on-error: true
+        run: python -I -S site_check.py --dir public
+
       - name: Publish everything
         uses: actions/upload-pages-artifact@v3
         with:
@@ -432,8 +468,12 @@ jobs:
     # deploy (run 40339049980) left Pages a whole cycle behind. Not after a
     # cancelled one, which may still be landing. Not when the carry of a new
     # forecast was lost (B-331, the forecast job's carry check).
+    #
+    # After a measured deploy skipped because its site lacked a layer (B-346):
+    # this site may be whole, and it mends Pages then. Not when this site lacks
+    # a layer itself: Pages keeps its last whole site.
     needs: [forecast, deploy-measured]
-    if: ${{ !cancelled() && needs.forecast.result == 'success' && needs.forecast.outputs.carry-lost != 'true' && (needs.deploy-measured.result == 'success' || needs.deploy-measured.result == 'failure') }}
+    if: ${{ !cancelled() && needs.forecast.result == 'success' && needs.forecast.outputs.carry-lost != 'true' && needs.forecast.outputs.whole != 'false' && (needs.deploy-measured.result == 'success' || needs.deploy-measured.result == 'failure' || needs.deploy-measured.result == 'skipped') }}
     runs-on: ubuntu-24.04
     environment:
       name: github-pages
@@ -456,6 +496,8 @@ jobs:
   # never takes R2 back to an older state, whatever the cache handed this run
   # (B-331): a layer whose pointer R2 holds newer is left as it is, and a
   # delete never takes what the prune would keep, judged on R2's own listing.
+  # And a layer the site lacks is held as R2 has it (B-346), so after an empty
+  # restore r2-measured publishes the new measured frames at once.
   # One cost remains: runs go one at a time, so the next run starts after these
   # finish. Normally that is under a minute after deploy-full; with R2 slow or
   # down the script's deadline and these timeouts hold it to a few minutes.
