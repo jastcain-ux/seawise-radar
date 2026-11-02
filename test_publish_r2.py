@@ -1,23 +1,49 @@
 """The R2 publisher's order and safety, against an in-memory bucket (no network, no boto3)."""
 import contextlib
+import datetime
 import hashlib
 import io
+import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 
 import publish_r2 as p
 
 
-class FakeBucket:
-    """Enough of boto3's S3 client for publish(): list, put, delete, in call order."""
+class Throttled(Exception):
+    """What botocore raises for R2's "slow down", as far as publish_r2 reads it."""
 
-    def __init__(self, objects=None, fail_on=None, put_delay=0):
+    def __init__(self, code="ServiceUnavailable", status=503):
+        super().__init__(f"An error occurred ({code}) when calling the DeleteObject operation: "
+                         "Reduce your concurrent request rate for the same object.")
+        self.response = {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}
+
+
+class FakeBucket:
+    """Enough of boto3's S3 client for publish(): list, get, put, delete, in call order."""
+
+    def __init__(self, objects=None, fail_on=None, put_delay=0, throttle=None, delete_delay=0, fail_get=False):
         self.objects = dict(objects or {})  # key -> bytes
         self.calls = []                     # ("put" | "delete", key), in order
+        self.gets = []                      # keys read with get_object
         self.fail_on = fail_on              # a key whose put raises
         self.put_delay = put_delay          # seconds each put takes
+        self.throttle = throttle            # (key, deletes in flight, tries so far) -> an exception to raise, or None
+        self.delete_delay = delete_delay    # seconds each delete takes
+        self.fail_get = fail_get            # every get_object raises
+        self.lock = threading.Lock()
+        self.in_flight = 0
+        self.most_in_flight = 0
+        self.delete_tries = {}
+
+    def get_object(self, Bucket, Key):
+        if self.fail_get:
+            raise IOError("read failed")
+        self.gets.append(Key)
+        return {"Body": io.BytesIO(self.objects[Key])}
 
     def get_paginator(self, name):
         assert name == "list_objects_v2"
@@ -39,8 +65,22 @@ class FakeBucket:
         self.objects[Key] = Body
 
     def delete_object(self, Bucket, Key):
-        self.calls.append(("delete", Key))
-        self.objects.pop(Key, None)
+        with self.lock:
+            self.in_flight += 1
+            self.most_in_flight = max(self.most_in_flight, self.in_flight)
+            tries = self.delete_tries.get(Key, 0)
+            self.delete_tries[Key] = tries + 1
+            err = self.throttle(Key, self.in_flight, tries) if self.throttle else None
+        try:
+            time.sleep(self.delete_delay)
+            if err is not None:
+                raise err
+            with self.lock:
+                self.calls.append(("delete", Key))
+                self.objects.pop(Key, None)
+        finally:
+            with self.lock:
+                self.in_flight -= 1
 
 
 def site(files):
@@ -233,6 +273,225 @@ class PrefixTests(unittest.TestCase):
                                    prefix="forecast-regional/"), 1, "no manifest: refused")
         self.assertEqual(p.publish(bucket, "b", site({"manifest.json": b"{}", "r-refc-0015-x.png": b"x"}),
                                    log=lambda *_: None, prefix="forecast-regional/"), 0)
+
+
+def manifest(generated, images, **extra):
+    return json.dumps(dict(generatedAt=generated, frames=[{"image": i} for i in images], **extra)).encode()
+
+
+def forecast(stamp, cells=("a", "b")):
+    """A forecast set's frames, named as render.py names them, by publication stamp."""
+    return {f"{c}-refc-0015-{stamp}.png": f"{c}{stamp}".encode() for c in cells}
+
+
+NOW = datetime.datetime(2026, 11, 2, 18, 0, tzinfo=datetime.timezone.utc)
+
+
+def a_site(root_stamp, generated, older_sets=(), observed_generated="2026-11-02T17:55:00Z"):
+    """A whole site: the forecast set stamped root_stamp in the root, any older sets beside it, a measured half."""
+    files = {"manifest.json": manifest(generated, forecast(root_stamp)),
+             "observed/manifest.json": manifest(observed_generated, ["n-20261102T1750Z-abc.png"]),
+             "observed/n-20261102T1750Z-abc.png": b"measured",
+             "lightning/index.json": json.dumps({"generatedAt": observed_generated, "cells": []}).encode(),
+             "lightning/a.json": b"[]"}
+    for stamp in (root_stamp,) + tuple(older_sets):
+        files.update(forecast(stamp))
+    return files
+
+
+class NeverBackInTime(unittest.TestCase):
+    """B-331: a site restored from an older carry never takes R2's newer state away."""
+
+    def test_an_older_carry_leaves_the_newer_forecast_and_the_frames_it_names(self):
+        # R2 has the 17:14 set the lost carry made; this site was restored from the carry before it (16:14).
+        r2 = a_site("20261102T1714Z", "2026-11-02T17:14:05Z", older_sets=("20261102T1614Z",),
+                    observed_generated="2026-11-02T17:45:00Z")
+        bucket = FakeBucket(r2)
+        lines = []
+        mine = a_site("20261102T1614Z", "2026-11-02T16:14:05Z")
+        self.assertEqual(p.publish(bucket, "b", site(mine), log=lines.append, now=NOW), 0)
+        self.assertEqual(bucket.objects["manifest.json"], r2["manifest.json"], "the forecast pointer never goes back")
+        for key in forecast("20261102T1714Z"):
+            self.assertIn(key, bucket.objects, "every frame R2's manifest names stays")
+        self.assertEqual(bucket.objects["observed/manifest.json"], mine["observed/manifest.json"],
+                         "a newer measured half still goes out")
+        self.assertTrue(any("manifest.json on R2 is newer" in l and "B-331" in l for l in lines), lines)
+        self.assertTrue(lines[-1].startswith("R2 check: the bucket holds"), lines[-1])
+
+    def test_a_held_layer_gets_no_put_and_no_delete(self):
+        r2 = a_site("20261102T1714Z", "2026-11-02T17:14:05Z", older_sets=("20261102T1614Z", "20261102T1514Z"))
+        bucket = FakeBucket(r2)
+        mine = a_site("20261102T1614Z", "2026-11-02T16:14:05Z", older_sets=("20261102T1314Z",))
+        self.assertEqual(p.publish(bucket, "b", site(mine), log=quiet, now=NOW), 0)
+        root = [c for c in bucket.calls if "/" not in c[1]]
+        self.assertEqual(root, [], "the root is left exactly as R2 has it")
+        self.assertNotIn("a-refc-0015-20261102T1314Z.png", bucket.objects, "nothing older is put back")
+
+    def test_a_newer_render_after_it_keeps_the_set_the_site_never_had_for_135_minutes(self):
+        # The run after: its forecast job drew 18:00's set; its site still lacks the 17:14 set its carry lost.
+        r2 = a_site("20261102T1714Z", "2026-11-02T17:14:05Z", older_sets=("20261102T1614Z",))
+        bucket = FakeBucket(r2)
+        mine = a_site("20261102T1800Z", "2026-11-02T18:00:30Z", older_sets=("20261102T1614Z",))
+        lines = []
+        self.assertEqual(p.publish(bucket, "b", site(mine), log=lines.append,
+                                   now=NOW + datetime.timedelta(minutes=5)), 0)
+        self.assertEqual(bucket.objects["manifest.json"], mine["manifest.json"])
+        for key in forecast("20261102T1714Z"):
+            self.assertIn(key, bucket.objects, "replaced 5 minutes ago: a phone may still be loading it")
+        self.assertTrue(any("2 the site lacks kept on R2" in l for l in lines), lines)
+        # 135 minutes after its replacement it goes, as the prune would have removed it.
+        self.assertEqual(p.publish(bucket, "b", site(mine), log=quiet,
+                                   now=NOW + datetime.timedelta(minutes=136)), 0)
+        for key in forecast("20261102T1714Z"):
+            self.assertNotIn(key, bucket.objects)
+
+    def test_the_lightning_index_never_goes_back(self):
+        r2 = dict(BASE, **{"lightning/index.json": json.dumps({"generatedAt": "2026-11-02T17:55:00Z", "cells": [1]}).encode(),
+                           "lightning/b.json": b"[1]"})
+        bucket = FakeBucket(r2)
+        mine = dict(BASE, **{"lightning/index.json": json.dumps({"generatedAt": "2026-11-02T17:35:00Z", "cells": []}).encode()})
+        self.assertEqual(p.publish(bucket, "b", site(mine), log=quiet, now=NOW), 0)
+        self.assertEqual(bucket.objects["lightning/index.json"], r2["lightning/index.json"])
+        self.assertIn("lightning/b.json", bucket.objects, "a held layer deletes nothing")
+
+    def test_the_regional_tier_under_its_prefix_never_goes_back_either(self):
+        newer = {"forecast-regional/manifest.json": manifest("2026-11-02T17:18:51Z", ["r-refc-0015-20261102T1718Z.png"]),
+                 "forecast-regional/r-refc-0015-20261102T1718Z.png": b"new"}
+        bucket = FakeBucket(dict(BASE, **newer))
+        older = {"manifest.json": manifest("2026-11-02T16:18:51Z", ["r-refc-0015-20261102T1618Z.png"]),
+                 "r-refc-0015-20261102T1618Z.png": b"old"}
+        self.assertEqual(p.publish(bucket, "b", site(older), log=quiet, prefix="forecast-regional/", now=NOW), 0)
+        for key, body in newer.items():
+            self.assertEqual(bucket.objects[key], body)
+
+    def test_a_pointer_with_no_time_is_published_as_before(self):
+        bucket = FakeBucket(dict(BASE, **{"manifest.json": b'{"frames":[]}'}))
+        lines = []
+        self.assertEqual(p.publish(bucket, "b", site(BASE), log=lines.append, now=NOW), 0)
+        self.assertEqual(bucket.objects["manifest.json"], BASE["manifest.json"])
+        self.assertTrue(any("no generatedAt" in l for l in lines))
+
+    def test_r2s_pointer_unreadable_stops_before_anything_changes(self):
+        bucket = FakeBucket(a_site("20261102T1714Z", "2026-11-02T17:14:05Z"), fail_get=True)
+        mine = a_site("20261102T1800Z", "2026-11-02T18:00:30Z")
+        with self.assertRaises(IOError):
+            p.publish(bucket, "b", site(mine), log=quiet, now=NOW)
+        self.assertEqual(bucket.calls, [])
+
+    def test_what_r2s_replaced_manifest_names_stays_for_that_publish(self):
+        # A coverage mask (no stamp) the site's manifest no longer names: kept while R2's manifest still names it.
+        old_mask, new_mask = "a-coverage-111.png", "a-coverage-222.png"
+        r2 = dict(BASE, **{"observed/manifest.json": manifest("2026-11-02T17:45:00Z", [],
+                                                              coverage={"frames": [{"image": old_mask}]}),
+                           "observed/" + old_mask: b"old"})
+        bucket = FakeBucket(r2)
+        mine = dict(BASE, **{"observed/manifest.json": manifest("2026-11-02T17:55:00Z", [],
+                                                                coverage={"frames": [{"image": new_mask}]}),
+                             "observed/" + new_mask: b"new"})
+        self.assertEqual(p.publish(bucket, "b", site(mine), log=quiet, now=NOW), 0)
+        self.assertIn("observed/" + old_mask, bucket.objects, "a phone on R2's last manifest still finds it")
+        self.assertEqual(p.publish(bucket, "b", site(mine), log=quiet, now=NOW), 0)
+        self.assertNotIn("observed/" + old_mask, bucket.objects, "named by nothing on either side: gone")
+
+    def test_the_changeovers_old_names_still_go_when_the_prune_says(self):
+        # B-282's changeover (2026-10-30 03:37Z): unstamped cloud names, every stamped set standing past 135 minutes.
+        stamped = {f"cloud/c-cloud-0060-{s}.png": b"c" for s in ("20261102T1400Z", "20261102T1500Z")}
+        unstamped = {f"cloud/c-cloud-{m:04d}.png": b"u" for m in range(0, 600, 60)}
+        cloud_manifest = manifest("2026-11-02T15:00:30Z", ["c-cloud-0060-20261102T1500Z.png"])
+        bucket = FakeBucket(dict(BASE, **stamped, **unstamped, **{"cloud/manifest.json": cloud_manifest}))
+        mine = dict(BASE, **stamped, **{"cloud/manifest.json": cloud_manifest})
+        self.assertEqual(p.publish(bucket, "b", site(mine), log=quiet, now=NOW), 0)
+        for key in unstamped:
+            self.assertNotIn(key, bucket.objects)
+
+
+class DeletesUnderTheRateLimit(unittest.TestCase):
+    """B-332: a big delete batch finishes or is left for the next run, and the check still means something."""
+
+    def big(self, n=770):
+        """A bucket of the site plus n old wind names; `self.mine` the site, as big, so the size guard lets it through."""
+        self.mine = dict(BASE, **{f"observed/x-{i:04d}.png": b"m%d" % i for i in range(n)})
+        return dict(self.mine, **{f"wind/c-wind-{i:04d}.png": b"w" for i in range(n)})
+
+    def test_deletes_go_at_most_delete_workers_at_a_time(self):
+        bucket = FakeBucket(self.big(200), delete_delay=0.001)
+        self.assertEqual(p.publish(bucket, "b", site(self.mine), log=quiet, sleep=lambda s: None), 0)
+        self.assertLessEqual(bucket.most_in_flight, p.DELETE_WORKERS)
+        self.assertEqual(set(bucket.objects), set(self.mine))
+
+    def test_a_bucket_that_throttles_more_than_four_at_once_takes_all_770(self):
+        def throttle(key, in_flight, tries):
+            return Throttled() if in_flight > 4 else None
+        bucket = FakeBucket(self.big(), throttle=throttle, delete_delay=0.0005)
+        lines = []
+        self.assertEqual(p.publish(bucket, "b", site(self.mine), log=lines.append, sleep=lambda s: None), 0, lines)
+        self.assertEqual(set(bucket.objects), set(self.mine))
+        # The same bucket and batch, 16 at a time, as before B-332: the batch stops red.
+        bucket = FakeBucket(self.big(), throttle=throttle, delete_delay=0.0005)
+        with self.assertRaises(RuntimeError):
+            p.run_all(lambda c, b, r, k, pre: c.delete_object(Bucket=b, Key=k), bucket, "b", None,
+                      sorted(k for k in bucket.objects if k.startswith("wind/")), 16, time.monotonic() + 60, "deleting")
+
+    def test_a_throttled_delete_is_tried_again_with_backoff(self):
+        waits = []
+        bucket = FakeBucket(self.big(3), throttle=lambda key, n, tries: Throttled() if tries < 2 else None)
+        self.assertEqual(p.publish(bucket, "b", site(self.mine), log=quiet, sleep=waits.append), 0)
+        self.assertEqual(set(bucket.objects), set(self.mine))
+        self.assertEqual(len(waits), 6, "two waits for each of the three keys")
+        self.assertTrue(all(w >= p.DELETE_BACKOFF_S for w in waits))
+
+    def test_429_and_slowdown_count_as_throttling_too(self):
+        for err in (Throttled("SlowDown", 503), Throttled("TooManyRequests", 429), Throttled("Other", 429)):
+            self.assertTrue(p.is_throttled(err), err.response)
+        self.assertFalse(p.is_throttled(IOError("boom")))
+        self.assertFalse(p.is_throttled(Throttled("AccessDenied", 403)))
+
+    def test_deletes_still_throttled_are_left_for_the_next_run_with_a_warning(self):
+        bucket = FakeBucket(self.big(10), throttle=lambda key, n, tries: Throttled() if key.endswith("0003.png") else None)
+        lines = []
+        self.assertEqual(p.publish(bucket, "b", site(self.mine), log=lines.append, sleep=lambda s: None), 0)
+        self.assertIn("wind/c-wind-0003.png", bucket.objects)
+        self.assertEqual(len(bucket.objects), len(self.mine) + 1)
+        self.assertTrue(any(l.startswith("::warning::R2: 1 of 10 deletes left for the next run") for l in lines), lines)
+        self.assertFalse(any(l.startswith("::error::") for l in lines), lines)
+        # The next run's plan holds it again and, unthrottled, deletes it.
+        bucket.throttle = None
+        self.assertEqual(p.publish(bucket, "b", site(self.mine), log=quiet), 0)
+        self.assertEqual(set(bucket.objects), set(self.mine))
+
+    def test_the_deadline_during_deletes_leaves_the_rest_and_passes(self):
+        bucket = FakeBucket(self.big(200), delete_delay=0.002)
+        lines = []
+        self.assertEqual(p.publish(bucket, "b", site(self.mine), log=lines.append, deadline_s=0.05,
+                                   sleep=lambda s: None), 0)
+        self.assertGreater(len(bucket.objects), len(self.mine), "some deletes were left")
+        self.assertTrue(any("deletes left for the next run" in l for l in lines), lines)
+
+    def test_a_delete_that_fails_for_another_reason_still_stops_red(self):
+        bucket = FakeBucket(self.big(5), throttle=lambda key, n, tries: Throttled("AccessDenied", 403))
+        with self.assertRaises(RuntimeError):
+            p.publish(bucket, "b", site(self.mine), log=quiet, sleep=lambda s: None)
+
+    def test_a_file_missing_after_the_publish_is_still_an_error(self):
+        class Dropping(FakeBucket):
+            def put_object(self, **kw):
+                super().put_object(**kw)
+                if kw["Key"] == "observed/n-1250.png":
+                    del self.objects[kw["Key"]]
+        lines = []
+        objects = self.big(10)
+        del objects["observed/n-1250.png"]  # so this run puts it, and the bucket drops it
+        self.assertEqual(p.publish(Dropping(objects), "b", site(self.mine), log=lines.append, sleep=lambda s: None), 1)
+        self.assertTrue(any(l.startswith("::error::R2 check: 1 files differ or are missing") for l in lines), lines)
+
+    def test_an_extra_key_nobody_meant_to_keep_is_still_an_error(self):
+        class Haunted(FakeBucket):
+            def delete_object(self, Bucket, Key):
+                super().delete_object(Bucket, Key)
+                self.objects["wind/appeared.png"] = b"?"
+        lines = []
+        self.assertEqual(p.publish(Haunted(self.big(3)), "b", site(self.mine), log=lines.append, sleep=lambda s: None), 1)
+        self.assertTrue(any("1 extra" in l for l in lines), lines)
 
 
 if __name__ == "__main__":

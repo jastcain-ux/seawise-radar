@@ -31,6 +31,33 @@ fails unless it holds this run's files exactly.
 Without its three secrets it says so and does nothing, so the workflow can carry
 this before the bucket exists.
 
+**R2 is never taken back to an older state (SeaWise B-331).** The site comes
+from the Actions cache, and `actions/cache/save` only warns when a save fails:
+the next run then restores an older carry, and copying that site would put an
+older manifest over the one phones hold and delete the newest set they are
+loading. So, layer by layer (each directory with a pointer of its own):
+
+  - **A pointer never goes back.** Where R2's pointer is newer than the site's
+    (by its own `generatedAt`), that layer is left exactly as R2 has it: nothing
+    put, nothing deleted there. A later publish with a newer render moves it on.
+  - **A delete never takes what the prune would keep.** The prune's own keep
+    rule (`KEEP_RULES`, the workflow's prune lines; test_workflow pins the two
+    together) is judged again on R2's own listing, with what R2's manifest names
+    kept for this publish too. So a set the site never had, because its cache
+    lost it, is kept on R2 for the same 135 minutes from its replacement as a
+    set the cache had.
+
+A directory the site lacks whole (a layer whose step failed) still goes, as
+Pages drops it; a directory with no keep rule (`lightning/`) deletes as before.
+
+**Deletes are throttled and late deletes are not a fault (SeaWise B-332).** R2
+answered a batch of 770 deletes, 16 at a time, with "Reduce your concurrent
+request rate for the same object" (2026-10-30 03:37Z), though 440 had gone at
+the same rate minutes before. Deletes now go DELETE_WORKERS at a time, a
+throttled one is tried again with backoff until the deadline, and a key still
+not deleted is left for the next run with a warning: the check's error stays
+for a file missing or wrong, and for an extra key nobody meant to keep.
+
 **Prefixes (SeaWise radar build 7, item 11).** The forecast's regional tier is
 rendered by a workflow of its own and published under `forecast-regional/`:
 `--prefix forecast-regional/` lists, puts, deletes and checks that part of the
@@ -39,12 +66,17 @@ workflow's publishes pass `--ignore-prefix forecast-regional/` so they never
 delete it or count it as extra.
 """
 import argparse
+import datetime
 import hashlib
+import json
 import mimetypes
 import os
+import random
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from prune import named_by, to_remove
 
 # Pointers are read every minute; frames are named by time or carry the run's version.
 POINTER_CACHE = "public, max-age=60"
@@ -68,9 +100,68 @@ REQUIRED = ("manifest.json", "observed/manifest.json")
 # whole publish and let the lightning index age.
 GUARD_FROM = 100
 
+# The prune's keep rule for each directory, as the workflows run prune.py there:
+# (--keep-newer-than, --from-replacement, --unstamped-as-old-as-stamped). One
+# fact in two places, so test_workflow pins every prune line to this table.
+KEEP_RULES = {
+    "": (135, True, False),                   # the radar's forecast, in the site's root
+    "observed/": (180, False, False),
+    "nowcast/": (70, False, False),
+    "cloud/": (135, True, True),
+    "wind/": (135, True, True),
+    "forecast-regional/": (135, True, False),  # its own workflow, under its own prefix
+}
+
+# Deletes go this many at a time, and a throttled one is tried this many times in
+# all, waiting DELETE_BACKOFF_S, doubled each time up to DELETE_BACKOFF_CAP_S (B-332).
+DELETE_WORKERS = 4
+DELETE_TRIES = 6
+DELETE_BACKOFF_S = 0.5
+DELETE_BACKOFF_CAP_S = 8.0
+
+# R2's answers that mean "slower", not "no".
+THROTTLED = {"ServiceUnavailable", "SlowDown", "TooManyRequests", "RequestLimitExceeded",
+             "Throttling", "ThrottlingException"}
+
 
 def is_pointer(key):
     return key.rsplit("/", 1)[-1] == "manifest.json" or key == "lightning/index.json"
+
+
+def directory_of(key):
+    """The directory part of a key, ending in '/', or '' for the site's root."""
+    return key.rsplit("/", 1)[0] + "/" if "/" in key else ""
+
+
+def pointer_of(directory):
+    """The key of a directory's pointer."""
+    return "lightning/index.json" if directory == "lightning/" else directory + "manifest.json"
+
+
+def generated_at(body):
+    """A pointer's own `generatedAt` as a UTC datetime, or None when it has none readable."""
+    try:
+        text = json.loads(body).get("generatedAt")
+        when = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=datetime.timezone.utc)
+
+
+def names_in(body):
+    """Every picture a manifest names (prune.named_by), or None when it cannot be read."""
+    try:
+        return named_by(json.loads(body))
+    except (ValueError, TypeError, AttributeError, KeyError):
+        return None
+
+
+def is_throttled(err):
+    """True for R2's "slow down" answers: a 429 or 503, or one of THROTTLED's codes."""
+    response = getattr(err, "response", None) or {}
+    code = (response.get("Error") or {}).get("Code")
+    status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+    return code in THROTTLED or status in (429, 503)
 
 
 def content_type(key):
@@ -149,10 +240,109 @@ def put(client, bucket, root, key, prefix=""):
         )
 
 
-def delete(client, bucket, root, key, prefix=""):
-    # One DeleteObject per key, never DeleteObjects: R2 does not bill deletes,
-    # and DeleteObjects needs a body checksum whose kind R2 may not accept.
-    client.delete_object(Bucket=bucket, Key=key)
+def read_local(root, key, prefix=""):
+    local = key[len(prefix):] if prefix and key.startswith(prefix) else key
+    with open(os.path.join(root, local), "rb") as f:
+        return f.read()
+
+
+def delete_all(client, bucket, keys, workers, deadline, sleep=time.sleep):
+    """Delete every key, `workers` at a time; returns the keys left for the next run, sorted.
+
+    One DeleteObject per key, never DeleteObjects: R2 does not bill deletes,
+    and DeleteObjects needs a body checksum whose kind R2 may not accept. A
+    throttled delete (`is_throttled`) is tried again after a backoff, up to
+    DELETE_TRIES in all; it, and any key the deadline comes before, is left
+    for the next run, whose plan holds it again (B-332). Any other failure
+    stops the rest and raises, as every stage did before.
+    """
+    if not keys:
+        return []
+
+    def one(key):
+        for attempt in range(DELETE_TRIES):
+            if time.monotonic() > deadline:
+                return key
+            try:
+                client.delete_object(Bucket=bucket, Key=key)
+                return None
+            except Exception as err:
+                if not is_throttled(err):
+                    raise
+                if attempt == DELETE_TRIES - 1:
+                    return key
+                wait = min(DELETE_BACKOFF_CAP_S, DELETE_BACKOFF_S * 2 ** attempt) * (1 + random.random() / 2)
+                if time.monotonic() + wait > deadline:
+                    return key
+                sleep(wait)
+        return key
+
+    left = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(one, k): k for k in keys}
+        try:
+            for fut in as_completed(futures):
+                err = fut.exception()
+                if err is not None:
+                    raise RuntimeError(f"deleting {futures[fut]} failed: {err}") from err
+                if fut.result() is not None:
+                    left.append(fut.result())
+        except BaseException:
+            for other in futures:
+                other.cancel()
+            raise
+    return sorted(left)
+
+
+def guard(client, bucket, root, local, remote, deletes, now, log, prefix=""):
+    """B-331's two rules: (directories left as R2 has them, keys the site lacks that stay).
+
+    Reads R2's copy of every pointer the site would replace. A directory whose
+    pointer R2 holds newer than the site's is held: nothing in it is put or
+    deleted. Elsewhere a delete stands only where the directory's keep rule,
+    judged on the site's names and R2's together, would remove it, with what
+    R2's manifest names kept for this publish beside what the site's names. A
+    pointer whose time cannot be read on either side is published as before.
+    """
+    held, local_named, remote_named = set(), {}, {}
+    for key in sorted(k for k in local if is_pointer(k)):
+        directory = directory_of(key)
+        mine = read_local(root, key, prefix)
+        if key.endswith("manifest.json"):
+            local_named[directory] = names_in(mine)
+        if key not in remote or remote[key] == local[key]:
+            continue
+        theirs = client.get_object(Bucket=bucket, Key=key)["Body"].read()
+        if key.endswith("manifest.json"):
+            remote_named[directory] = names_in(theirs) or set()
+        r2_time, site_time = generated_at(theirs), generated_at(mine)
+        if r2_time is None or site_time is None:
+            log(f"::warning::R2: {key}: no generatedAt to compare on one side; published as before")
+        elif r2_time > site_time:
+            held.add(directory)
+            log(f"::warning::R2: {key} on R2 is newer than this site's ({r2_time:%H:%M:%SZ} against "
+                f"{site_time:%H:%M:%SZ}): that layer is left as R2 has it. This run's cache is older than "
+                f"the last publish, so a carry was lost (SeaWise B-331)")
+
+    kept = set()
+    by_directory = {}
+    for key in deletes:
+        by_directory.setdefault(directory_of(key), []).append(key)
+    for directory, keys in by_directory.items():
+        if directory in held:
+            kept.update(keys)
+            continue
+        rule = KEEP_RULES.get(directory)
+        if rule is None or pointer_of(directory) not in local or local_named.get(directory) is None:
+            continue
+        grace, from_replacement, unstamped_as_old = rule
+        n = len(directory)
+        names = sorted({k[n:] for k in list(local) + list(remote) if directory_of(k) == directory})
+        keep = local_named[directory] | remote_named.get(directory, set()) | {"manifest.json"}
+        removable = set(to_remove(names, keep, now, grace, from_replacement=from_replacement,
+                                  unstamped_as_old_as_stamped=unstamped_as_old))
+        kept.update(k for k in keys if k[n:] not in removable)
+    return held, kept
 
 
 def run_all(action, client, bucket, root, keys, workers, deadline, what, prefix=""):
@@ -176,12 +366,13 @@ def run_all(action, client, bucket, root, keys, workers, deadline, what, prefix=
             raise
 
 
-def publish(client, bucket, root, workers=16, log=print, deadline_s=DEADLINE_S, prefix="", ignore=()):
+def publish(client, bucket, root, workers=16, log=print, deadline_s=DEADLINE_S, prefix="", ignore=(),
+            now=None, sleep=time.sleep, delete_workers=DELETE_WORKERS):
     """Publish root to the bucket in the safe order, then check it. Returns 0 or 1.
 
     With `prefix`, root is published under it and only that part of the bucket
     is read, deleted or checked; with `ignore`, keys under those prefixes are
-    left alone (another workflow's).
+    left alone (another workflow's). `now` is the keep rule's clock (UTC).
     """
     deadline = time.monotonic() + deadline_s
     local = {prefix + k: v for k, v in local_files(root).items()}
@@ -192,21 +383,36 @@ def publish(client, bucket, root, workers=16, log=print, deadline_s=DEADLINE_S, 
         log(f"::error::R2: refusing to publish {root}: {reason}; nothing changed")
         return 1
     frames, pointers, deletes = plan(local, remote)
+    held, kept = guard(client, bucket, root, local, remote, deletes,
+                       now or datetime.datetime.now(datetime.timezone.utc), log, prefix)
+    frames = [k for k in frames if directory_of(k) not in held]
+    pointers = [k for k in pointers if directory_of(k) not in held]
+    deletes = [k for k in deletes if k not in kept]
     where = f" under {prefix}" if prefix else ""
     log(f"R2{where}: {len(local)} files here, {len(remote)} in the bucket; "
-        f"{len(frames)} frames and {len(pointers)} pointers to put, {len(deletes)} to delete")
+        f"{len(frames)} frames and {len(pointers)} pointers to put, {len(deletes)} to delete"
+        + (f" ({len(kept)} the site lacks kept on R2)" if kept else ""))
     run_all(put, client, bucket, root, frames, workers, deadline, "putting frames", prefix)
     run_all(put, client, bucket, root, pointers, workers, deadline, "putting pointers", prefix)
-    run_all(delete, client, bucket, root, deletes, workers, deadline, "deleting", prefix)
+    late = delete_all(client, bucket, deletes, delete_workers, deadline, sleep)
+    if late:
+        log(f"::warning::R2: {len(late)} of {len(deletes)} deletes left for the next run, R2 throttling them or "
+            f"the deadline reached (first {late[:3]}); every file this run publishes had landed (SeaWise B-332)")
 
     after = remote_files(client, bucket, prefix, ignore)
-    wrong = sorted(k for k in local if after.get(k) != local[k])
-    extra = sorted(k for k in after if k not in local)
+    wrong = sorted(k for k in local if directory_of(k) not in held and after.get(k) != local[k])
+    meant = kept | set(late)
+    extra = sorted(k for k in after if k not in local and k not in meant and directory_of(k) not in held)
     if wrong or extra:
         log(f"::error::R2 check: {len(wrong)} files differ or are missing "
             f"(first {wrong[:3]}), {len(extra)} extra (first {extra[:3]})")
         return 1
-    log(f"R2 check: the bucket holds this run's {len(local)} files exactly")
+    published = sum(1 for k in local if directory_of(k) not in held)
+    if held or kept or late:
+        log(f"R2 check: the bucket holds this run's {published} files, with {len(held)} layers left as R2 has "
+            f"them, {len(kept)} files the site lacks kept and {len(late)} deletes left for the next run")
+    else:
+        log(f"R2 check: the bucket holds this run's {len(local)} files exactly")
     return 0
 
 
