@@ -424,21 +424,25 @@ class DeletesUnderTheRateLimit(unittest.TestCase):
         self.mine = dict(BASE, **{f"observed/x-{i:04d}.png": b"m%d" % i for i in range(n)})
         return dict(self.mine, **{f"wind/c-wind-{i:04d}.png": b"w" for i in range(n)})
 
-    def test_deletes_go_at_most_delete_workers_at_a_time(self):
-        bucket = FakeBucket(self.big(200), delete_delay=0.001)
+    def test_deletes_go_sixteen_at_a_time_as_the_hourly_batches_always_have(self):
+        # 1,562 deletes every forecast tick went 16 at a time without a throttle; fewer would lengthen every run.
+        self.assertEqual(p.DELETE_WORKERS, 16)
+        bucket = FakeBucket(self.big(200), delete_delay=0.005)
         self.assertEqual(p.publish(bucket, "b", site(self.mine), log=quiet, sleep=lambda s: None), 0)
-        self.assertLessEqual(bucket.most_in_flight, p.DELETE_WORKERS)
+        self.assertEqual(bucket.most_in_flight, p.DELETE_WORKERS)
         self.assertEqual(set(bucket.objects), set(self.mine))
 
-    def test_a_bucket_that_throttles_more_than_four_at_once_takes_all_770(self):
+    def test_the_2026_10_30_batch_replayed_finishes(self):
+        # 770 deletes 16 at a time; R2 said "same object" to one key on both of the client's two tries.
         def throttle(key, in_flight, tries):
-            return Throttled() if in_flight > 4 else None
-        bucket = FakeBucket(self.big(), throttle=throttle, delete_delay=0.0005)
+            return Throttled() if key == "wind/c-wind-0240.png" and tries < 2 else None
+        bucket = FakeBucket(self.big(), throttle=throttle, delete_delay=0.0002)
         lines = []
         self.assertEqual(p.publish(bucket, "b", site(self.mine), log=lines.append, sleep=lambda s: None), 0, lines)
         self.assertEqual(set(bucket.objects), set(self.mine))
-        # The same bucket and batch, 16 at a time, as before B-332: the batch stops red.
-        bucket = FakeBucket(self.big(), throttle=throttle, delete_delay=0.0005)
+        self.assertFalse(any(l.startswith("::") for l in lines), lines)
+        # The same bucket and batch through the stage as it was (every key once, the first failure stops it): red.
+        bucket = FakeBucket(self.big(), throttle=throttle, delete_delay=0.0002)
         with self.assertRaises(RuntimeError):
             p.run_all(lambda c, b, r, k, pre: c.delete_object(Bucket=b, Key=k), bucket, "b", None,
                       sorted(k for k in bucket.objects if k.startswith("wind/")), 16, time.monotonic() + 60, "deleting")
@@ -471,7 +475,7 @@ class DeletesUnderTheRateLimit(unittest.TestCase):
         self.assertEqual(set(bucket.objects), set(self.mine))
 
     def test_the_deadline_during_deletes_leaves_the_rest_and_passes(self):
-        bucket = FakeBucket(self.big(200), delete_delay=0.002)
+        bucket = FakeBucket(self.big(200), delete_delay=0.01)  # 200 / 16 x 10 ms: past a 50 ms deadline
         lines = []
         self.assertEqual(p.publish(bucket, "b", site(self.mine), log=lines.append, deadline_s=0.05,
                                    sleep=lambda s: None), 0)

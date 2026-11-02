@@ -50,13 +50,17 @@ loading. So, layer by layer (each directory with a pointer of its own):
 A directory the site lacks whole (a layer whose step failed) still goes, as
 Pages drops it; a directory with no keep rule (`lightning/`) deletes as before.
 
-**Deletes are throttled and late deletes are not a fault (SeaWise B-332).** R2
-answered a batch of 770 deletes, 16 at a time, with "Reduce your concurrent
-request rate for the same object" (2026-10-30 03:37Z), though 440 had gone at
-the same rate minutes before. Deletes now go DELETE_WORKERS at a time, a
-throttled one is tried again with backoff until the deadline, and a key still
-not deleted is left for the next run with a warning: the check's error stays
-for a file missing or wrong, and for an extra key nobody meant to keep.
+**A throttled delete waits, and a late delete is not a fault (SeaWise B-332).**
+R2 answered one key of a batch of 770 deletes, 16 at a time, with "Reduce your
+concurrent request rate for the same object" twice (2026-10-30 03:37Z), and the
+first failure stopped the stage red. The batch size was not the cause: since
+the push, five more batches of 770 and every hourly batch of 1,562 went 16 at
+a time without one (60 r2-full logs read 2026-11-02), and fewer workers would
+add about 45 s to every forecast tick, which the next run waits for. So the
+throttled key itself waits: it is tried again with backoff until the
+deadline, and a key still not deleted is left for the next run with a
+warning. The check's error stays for a file missing or wrong, and for an
+extra key nobody meant to keep.
 
 **Prefixes (SeaWise radar build 7, item 11).** The forecast's regional tier is
 rendered by a workflow of its own and published under `forecast-regional/`:
@@ -112,9 +116,10 @@ KEEP_RULES = {
     "forecast-regional/": (135, True, False),  # its own workflow, under its own prefix
 }
 
-# Deletes go this many at a time, and a throttled one is tried this many times in
-# all, waiting DELETE_BACKOFF_S, doubled each time up to DELETE_BACKOFF_CAP_S (B-332).
-DELETE_WORKERS = 4
+# Deletes go this many at a time, as puts do (see the note at the top), and a
+# throttled one is tried this many times in all, waiting DELETE_BACKOFF_S,
+# doubled each time up to DELETE_BACKOFF_CAP_S (B-332).
+DELETE_WORKERS = 16
 DELETE_TRIES = 6
 DELETE_BACKOFF_S = 0.5
 DELETE_BACKOFF_CAP_S = 8.0
