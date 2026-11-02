@@ -104,7 +104,8 @@ class NowcastJobTests(unittest.TestCase):
         self.assertEqual(full["needs"], ["forecast", "deploy-measured"])
         self.assertIsNotNone(full["if"], "with no if, a failed nowcast job would skip this deploy")
         for part in ("!cancelled()", "needs.forecast.result == 'success'",
-                     "needs.deploy-measured.result == 'success'"):
+                     "needs.deploy-measured.result == 'success'", "needs.deploy-measured.result == 'failure'",
+                     "needs.forecast.outputs.carry-lost != 'true'"):
             self.assertIn(part, full["if"])
 
     def test_r2_gets_the_nowcast_between_the_measured_and_the_full_copies(self):
@@ -126,6 +127,228 @@ class NowcastJobTests(unittest.TestCase):
     def test_every_job_runs_on_the_pinned_image(self):
         for name, job in self.jobs.items():
             self.assertIn("runs-on: ubuntu-24.04", job["text"], name)
+
+
+# ---- A local replay of the workflow's logic (Actions cannot be run here) ----
+
+STATUS_FUNCTIONS = ("success()", "failure()", "cancelled()", "always()")
+TOKEN = re.compile(r"(&&|\|\||==|!=|!|\(|\)|'[^']*'|[A-Za-z_][A-Za-z0-9_.\-]*\(\)|[A-Za-z_][A-Za-z0-9_.\-]*)")
+
+
+def evaluate(expr, values, status):
+    """GitHub's `if:` on the values given (no YAML, no runner).
+
+    `values` maps `needs.x.result`, `needs.x.outputs.y` and `steps.x.outputs.y` to strings, absent ones being '';
+    `status` maps the four status functions to booleans. An `if:` naming no status function is GitHub's
+    `success() && (...)`. Strings compare without case, as GitHub's do; `||` and `&&` hand back an operand.
+    """
+    expr = (expr or "").strip()
+    if expr.startswith("${{") and expr.endswith("}}"):
+        expr = expr[3:-2].strip()
+    if not expr:
+        expr = "success()"
+    elif not any(f in expr for f in STATUS_FUNCTIONS):
+        expr = f"success() && ({expr})"
+    tokens, at = [], 0
+    while at < len(expr):
+        if expr[at].isspace():
+            at += 1
+            continue
+        m = TOKEN.match(expr, at)
+        if not m:
+            raise ValueError(f"cannot read {expr[at:]!r}")
+        tokens.append(m.group(1))
+        at = m.end()
+    py = []
+    for t in tokens:
+        if t == "&&":
+            py.append(" and ")
+        elif t == "||":
+            py.append(" or ")
+        elif t == "!":
+            py.append(" not ")
+        elif t in ("==", "!=", "(", ")"):
+            py.append(f" {t} ")
+        elif t.startswith("'"):
+            py.append(repr(t[1:-1].lower()))
+        elif t in STATUS_FUNCTIONS:
+            py.append(repr(status[t]))
+        else:
+            py.append(repr(str(values.get(t, "")).lower()))
+    try:
+        return bool(eval("".join(py), {"__builtins__": {}}))
+    except SyntaxError as err:
+        raise ValueError(f"cannot read {expr!r}") from err
+
+
+def replay(jobs, ends=None, outputs=None):
+    """Every job's result when each job that runs ends as `ends` says (else success), with its `outputs`.
+
+    A job's status functions look at every job before it, not only the ones it names (L-290).
+    """
+    ends, outputs = ends or {}, outputs or {}
+    results = {}
+
+    def before(name):
+        seen, todo = set(), list(jobs[name]["needs"])
+        while todo:
+            n = todo.pop()
+            if n not in seen:
+                seen.add(n)
+                todo.extend(jobs[n]["needs"])
+        return seen
+
+    while len(results) < len(jobs):
+        for name, job in jobs.items():
+            if name in results or any(n not in results for n in job["needs"]):
+                continue
+            prior = [results[n] for n in before(name)]
+            status = {"success()": all(r == "success" for r in prior), "failure()": any(r == "failure" for r in prior),
+                      "cancelled()": False, "always()": True}
+            values = {}
+            for n in job["needs"]:
+                values[f"needs.{n}.result"] = results[n]
+                if results[n] != "skipped":
+                    for k, v in outputs.get(n, {}).items():
+                        values[f"needs.{n}.outputs.{k}"] = v
+            results[name] = ends.get(name, "success") if evaluate(job["if"], values, status) else "skipped"
+    return results
+
+
+def steps_of(job_text):
+    """A job's steps in order, each {"name", "id", "if", "text"}, read off the file's layout."""
+    steps = []
+    for line in job_text.split("\n"):
+        m = re.match(r"^      - (name|uses): (.+)$", line)
+        if m:
+            steps.append({"name": m.group(2), "id": None, "if": None, "text": line})
+            continue
+        if not steps or not line.startswith("        "):
+            continue
+        steps[-1]["text"] += "\n" + line
+        m = re.match(r"^        (id|if|name): (.+)$", line)
+        if m:
+            steps[-1][m.group(1)] = m.group(2)
+    return steps
+
+
+class WorkflowReplayTests(unittest.TestCase):
+    """The job graph and the carry check replayed on the file's own conditions (B-330, B-331)."""
+
+    def setUp(self):
+        self.jobs = jobs_of(os.path.join(".github", "workflows", "radar.yml"))
+
+    def test_the_evaluator_reads_github_as_github_does(self):
+        on = {"success()": True, "failure()": False, "cancelled()": False, "always()": True}
+        self.assertTrue(evaluate("${{ !cancelled() && needs.a.result == 'success' }}", {"needs.a.result": "success"}, on))
+        self.assertFalse(evaluate("needs.a.result == 'success'", {"needs.a.result": "success"}, dict(on, **{"success()": False})),
+                         "no status function: success() is implied")
+        self.assertTrue(evaluate("steps.x.outputs.found == 'false'", {"steps.x.outputs.found": "FALSE"}, on),
+                        "strings compare without case")
+        self.assertFalse(evaluate("steps.x.outputs.found == 'false'", {}, on), "an output never written is ''")
+        with self.assertRaises(ValueError):
+            evaluate("needs.a.result === 1", {}, on)
+
+    def test_every_job_runs_on_a_good_run(self):
+        self.assertEqual(set(replay(self.jobs).values()), {"success"})
+
+    def test_a_failed_measured_deploy_no_longer_costs_pages_the_full_site(self):
+        got = replay(self.jobs, ends={"deploy-measured": "failure"})
+        self.assertEqual(got["deploy-full"], "success", "B-330: the full site mends the failed measured deploy")
+        self.assertEqual(got["r2-full"], "success")
+        # The condition before B-330, replayed the same way, skipped it (run 40339049980).
+        old = dict(self.jobs, **{"deploy-full": dict(self.jobs["deploy-full"], **{"if": (
+            "${{ !cancelled() && needs.forecast.result == 'success' && needs.deploy-measured.result == 'success' }}")})})
+        self.assertEqual(replay(old, ends={"deploy-measured": "failure"})["deploy-full"], "skipped")
+
+    def test_a_cancelled_measured_deploy_still_skips_the_full_deploy(self):
+        self.assertEqual(replay(self.jobs, ends={"deploy-measured": "cancelled"})["deploy-full"], "skipped")
+
+    def test_a_lost_carry_keeps_the_new_forecast_off_pages_but_not_off_r2(self):
+        got = replay(self.jobs, outputs={"forecast": {"carry-lost": "true"}})
+        self.assertEqual(got["deploy-full"], "skipped")
+        self.assertEqual(got["r2-full"], "success", "publish_r2.py guards R2 itself")
+        self.assertEqual(replay(self.jobs, outputs={"forecast": {"carry-lost": ""}})["deploy-full"], "success")
+
+    def test_a_failed_nowcast_job_still_publishes_the_forecast_everywhere(self):
+        got = replay(self.jobs, ends={"nowcast": "failure"})
+        self.assertEqual((got["forecast"], got["deploy-full"], got["r2-full"], got["r2-nowcast"]),
+                         ("success", "success", "success", "skipped"))
+
+    def test_a_failed_r2_copy_never_stops_the_next_one(self):
+        got = replay(self.jobs, ends={"r2-measured": "failure", "r2-nowcast": "failure"})
+        self.assertEqual((got["r2-nowcast"], got["r2-full"], got["deploy-full"]), ("failure", "success", "success"))
+
+    def test_a_failed_forecast_job_publishes_no_full_site(self):
+        got = replay(self.jobs, ends={"forecast": "failure"})
+        self.assertEqual((got["deploy-full"], got["r2-full"]), ("skipped", "skipped"))
+
+    def test_a_failed_measured_job_publishes_nothing(self):
+        got = replay(self.jobs, ends={"measured": "failure"})
+        self.assertEqual({n for n, r in got.items() if r != "skipped"}, {"measured"})
+
+    def carry_steps(self):
+        steps = steps_of(self.jobs["forecast"]["text"])
+        names = [s["name"] for s in steps]
+        start = names.index("Carry the frames to the next run")
+        return steps[start:names.index("Publish everything") + 1]
+
+    def test_the_carry_is_checked_after_it_is_saved_and_before_anything_is_published(self):
+        steps = self.carry_steps()
+        self.assertEqual([s["name"] for s in steps],
+                         ["Carry the frames to the next run", "Check the carry landed",
+                          "Carry the frames again, the first carry not found", "Check the second carry landed",
+                          "Keep a new forecast no carry holds off GitHub Pages", "Publish everything"])
+        first, again = steps[1], steps[3]
+        for step in (first, again):
+            self.assertIn("continue-on-error: true", step["text"], "a broken check never holds the forecast back")
+            self.assertIn("python carry_check.py", step["text"])
+        self.assertIn('--key "helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}-full"', first["text"])
+        self.assertIn("key: helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}-full-again", steps[2]["text"])
+        self.assertIn('--key "helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}-full-again"', again["text"])
+        self.assertIn("carry-lost: ${{ steps.lost.outputs.lost }}", self.jobs["forecast"]["text"])
+        self.assertIn('echo "lost=true" >> "$GITHUB_OUTPUT"', steps[4]["text"])
+
+    def test_the_carry_check_replayed(self):
+        steps = {s["name"]: s for s in self.carry_steps()}
+        on = {"success()": True, "failure()": False, "cancelled()": False, "always()": True}
+
+        def run(first, second, rendered):
+            values = {"steps.forecast.outputs.rendered": rendered, "steps.carried.outputs.found": first}
+            ran = {}
+            for name in ("Carry the frames again, the first carry not found", "Check the second carry landed",
+                         "Keep a new forecast no carry holds off GitHub Pages"):
+                ran[name] = evaluate(steps[name]["if"], values, on)
+                if name == "Check the second carry landed" and ran[name]:
+                    values["steps.carried-again.outputs.found"] = second
+            return tuple(ran.values())
+
+        #                   first     second   drawn    -> saved again, checked again, kept off Pages
+        self.assertEqual(run("true", None, "true"), (False, False, False))
+        self.assertEqual(run("false", "true", "true"), (True, True, False))
+        self.assertEqual(run("false", "false", "true"), (True, True, True))
+        self.assertEqual(run("false", "false", "false"), (True, True, False), "no new forecast: nothing to keep off")
+        self.assertEqual(run("false", "unknown", "true"), (True, True, False), "unknown counts as landed")
+        self.assertEqual(run("unknown", None, "true"), (False, False, False))
+        self.assertEqual(run("", None, "true"), (False, False, False), "a check that crashed wrote nothing")
+
+
+class KeepRuleTests(unittest.TestCase):
+    """publish_r2.KEEP_RULES is the prune's keep rule as the workflows run it (B-331): one fact, pinned in both places."""
+
+    PRUNE = re.compile(r"python prune\.py --dir (\S+) --keep-newer-than (\d+)((?: --[a-z-]+)*)")
+
+    def test_every_prune_line_matches_the_publishers_table(self):
+        import publish_r2
+        found = {}
+        for path, root in ((os.path.join(".github", "workflows", "radar.yml"), "public"),
+                           (os.path.join(".github", "workflows", "forecast-regional.yml"), "site")):
+            with open(os.path.join(HERE, path)) as f:
+                for d, minutes, flags in self.PRUNE.findall(f.read()):
+                    self.assertTrue(d == root or d.startswith(root + "/"), d)
+                    key = d[len(root) + 1:] + "/" if d != root else ""
+                    found[key] = (int(minutes), "--from-replacement" in flags, "--unstamped-as-old-as-stamped" in flags)
+        self.assertEqual(found, publish_r2.KEEP_RULES)
 
 
 if __name__ == "__main__":

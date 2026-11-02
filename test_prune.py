@@ -242,7 +242,11 @@ class ForecastPruneTests(unittest.TestCase):
         carry = radar.index("- name: Carry the frames to the next run\n")
         self.assertLess(render, carry)
         self.assertNotIn("continue-on-error", radar[render:radar.index("- name: Start the regional tier")])
-        self.assertNotIn("if:", radar[carry:radar.index("- name: Publish everything")])
+        # The carry has no `if:`; the carry check's steps after it (B-331) have conditions on its outputs, but
+        # none names a status function, so none runs once a step before it has failed.
+        self.assertNotIn("if:", radar[carry:radar.index("- name: Check the carry landed")])
+        for status in ("always()", "failure()", "cancelled()"):
+            self.assertNotIn(status, radar[carry:radar.index("- name: Publish everything")])
         regional = self.read(os.path.join(".github", "workflows", "forecast-regional.yml"))
         step = regional[regional.index("- name: Render the regional tier"):regional.index("- name: Prune pictures")]
         self.assertNotIn("continue-on-error", step)

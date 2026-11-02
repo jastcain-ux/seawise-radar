@@ -108,7 +108,7 @@ jobs:
       # Measured radar, every run. Cheap: one or two new frames per run,
       # about 1.5 MB in and 400 KB out each.
       - name: Unit tests for the renderer maths
-        run: python -m unittest test_cells test_nowcast test_render test_steps test_gate test_prune test_workflow test_coverage_mask
+        run: python -m unittest test_cells test_nowcast test_render test_steps test_gate test_prune test_workflow test_coverage_mask test_carry_check
 
       - name: Render measured frames
         run: python observed.py --out public/observed
@@ -244,10 +244,15 @@ jobs:
     if: ${{ !cancelled() && needs.measured.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
-    # actions: write for one step, the dispatch of the regional tier's workflow.
+    # actions: write for one step, the dispatch of the regional tier's workflow
+    # (and read, for the carry check's look at the cache list).
     permissions:
       contents: read
       actions: write
+    # "true" when this run drew a new forecast and no carry of it landed (B-331):
+    # deploy-full then keeps it off GitHub Pages.
+    outputs:
+      carry-lost: ${{ steps.lost.outputs.lost }}
     steps:
       # The write token is for the dispatch step alone, which reads GH_TOKEN; kept out of `.git/config`, so the
       # renderer and its pinned packages never run with it readable (build 7's renderer reader, N-6.1).
@@ -361,6 +366,45 @@ jobs:
           path: public
           key: helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}-full
 
+      # actions/cache/save only warns when a save fails (B-331). The next run
+      # would then restore the carry before this one, and its measured deploy
+      # would hand Pages a site without the forecast drawn here, under phones
+      # holding its manifest. So the carry is looked up by its exact key and
+      # saved once more when it is not there; when neither landed and this run
+      # drew a new forecast, Pages keeps its site this run (deploy-full) and the
+      # next run draws the forecast again. R2 still gets this run's site:
+      # publish_r2.py never takes R2 back to an older state. A check that cannot
+      # ask GitHub counts as landed, and both checks are continue-on-error, so a
+      # broken check can never keep the forecast off Pages.
+      - name: Check the carry landed
+        id: carried
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python carry_check.py --repo "${{ github.repository }}" --key "helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}-full"
+
+      - name: Carry the frames again, the first carry not found
+        if: steps.carried.outputs.found == 'false'
+        uses: actions/cache/save@v4
+        with:
+          path: public
+          key: helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}-full-again
+
+      - name: Check the second carry landed
+        id: carried-again
+        if: steps.carried.outputs.found == 'false'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python carry_check.py --repo "${{ github.repository }}" --key "helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}-full-again"
+
+      - name: Keep a new forecast no carry holds off GitHub Pages
+        id: lost
+        if: steps.carried-again.outputs.found == 'false' && steps.forecast.outputs.rendered == 'true'
+        run: |
+          echo "::error::Neither carry of this run's new forecast landed: GitHub Pages keeps its site until the next run draws the forecast again; R2 gets it now (SeaWise B-331)"
+          echo "lost=true" >> "$GITHUB_OUTPUT"
+
       - name: Publish everything
         uses: actions/upload-pages-artifact@v3
         with:
@@ -374,8 +418,14 @@ jobs:
     # Said outright since the nowcast job (B-20): a job with no `if:` is
     # skipped when any job before it failed, the nowcast job included, and a
     # failed nowcast must not cost Pages the forecast.
+    #
+    # And after a failed measured deploy too (B-330): this site is a superset of
+    # that one and newer, so it mends it; until then a GitHub 500 on the measured
+    # deploy (run 40339049980) left Pages a whole cycle behind. Not after a
+    # cancelled one, which may still be landing. Not when the carry of a new
+    # forecast was lost (B-331, the forecast job's carry check).
     needs: [forecast, deploy-measured]
-    if: ${{ !cancelled() && needs.forecast.result == 'success' && needs.deploy-measured.result == 'success' }}
+    if: ${{ !cancelled() && needs.forecast.result == 'success' && needs.forecast.outputs.carry-lost != 'true' && (needs.deploy-measured.result == 'success' || needs.deploy-measured.result == 'failure') }}
     runs-on: ubuntu-24.04
     environment:
       name: github-pages
@@ -393,8 +443,12 @@ jobs:
   # deploy, and a failure in either leaves the run green (continue-on-error) with
   # an error line in its summary. Each publishes exactly what its Pages deploy
   # publishes, by unpacking the same artifact. publish_r2.py holds the order:
-  # frames, then manifests, then deletes, stopping at the first failure. One
-  # cost remains: runs go one at a time, so the next run starts after these
+  # frames, then manifests, then deletes, stopping at the first failure; a
+  # delete R2 throttles is left for the next run with a warning (B-332). It
+  # never takes R2 back to an older state, whatever the cache handed this run
+  # (B-331): a layer whose pointer R2 holds newer is left as it is, and a
+  # delete never takes what the prune would keep, judged on R2's own listing.
+  # One cost remains: runs go one at a time, so the next run starts after these
   # finish. Normally that is under a minute after deploy-full; with R2 slow or
   # down the script's deadline and these timeouts hold it to a few minutes.
   r2-measured:
