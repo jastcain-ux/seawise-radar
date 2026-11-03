@@ -154,7 +154,7 @@ border stays inside a NOAA radar's 460 km reach, so no mask catches it. Each
 run reads 263 witness points on the newest step: water near eight Canadian
 radars, more than 500 km from every NOAA radar, which only a Canadian radar can
 mark covered. A radar is present when half its points or more read covered; the
-feed is in when more than half the eight are. The manifest says so under
+feed is in when at most one of the eight is absent. The manifest says so under
 `canada` (`observedTime`, `inMosaic`, and each witness by its ECCC id), a key the
 installed builds ignore; with no block nothing is known. On NOAA's own files it
 read out at four moments inside the 2023 outage and in at four outside it.
@@ -179,11 +179,13 @@ address from 1.1; GitHub Pages keeps publishing for every older build.
   only if every frame landed, then deletes. "Changed" is by content (R2's ETag
   is the MD5 of a single-part upload), never by size or time.
 - **The check:** after each publish the bucket is listed again and must hold
-  exactly the run's files.
+  the run's files and nothing else but what the rules below keep on purpose (a
+  held layer, a file the keep rule keeps, a delete left for the next run).
 - **Safety:** it refuses a directory without `observed/manifest.json`. It never
   takes R2 back in time (SeaWise B-331): a layer whose pointer R2 holds newer is
   left as R2 has it, and a delete goes only where the prune's keep rule, judged
-  on R2's own listing, would remove it. A layer the site lacks, R2 holding its
+  on R2's own listing, would remove it (`lightning/`, which has no keep rule,
+  deletes what the site lacks while the site holds its index). A layer the site lacks, R2 holding its
   pointer, is held as R2 has it (SeaWise B-346): no step deletes a layer's
   folder, so that happens only while a site regrows after a cache restore that
   found nothing, and R2 then takes the new measured frames at once and keeps its
@@ -194,6 +196,10 @@ address from 1.1; GitHub Pages keeps publishing for every older build.
 - **GitHub Pages** takes whole sites, so before each Pages deploy
   `site_check.py` asks whether the site holds every layer's pointer; one that
   does not is not deployed, and Pages keeps its last whole site (SeaWise B-346).
+- **Retiring a layer** (the renderer no longer drawing one) takes two hand steps,
+  or it never leaves: remove its pointer from `site_check.LAYERS` (else Pages
+  never deploys again), and delete its folder from R2 by hand (R2 holds a layer
+  the site lacks).
 - **Deletes** are one `DeleteObject` per key: free on R2, and no body checksum.
 - **Secrets:** `R2_ENDPOINT` (the account's S3 endpoint,
   `https://<account id>.r2.cloudflarestorage.com`, with no bucket on the end),

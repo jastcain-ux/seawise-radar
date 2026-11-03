@@ -26,7 +26,9 @@ or a delete through, and the next run carries on from what landed. "Differs" is
 decided by content, never by size or time: R2's ETag for a single-part upload is
 the file's MD5 (checked against radar.seawiseweather.com on 2026-10-04), and
 every upload here is single part. A check at the end lists the bucket again and
-fails unless it holds this run's files exactly.
+fails unless it holds this run's files, and nothing else but what the rules
+below keep on purpose (a held layer, a file the keep rule keeps, a delete left
+for the next run).
 
 Without its three secrets it says so and does nothing, so the workflow can carry
 this before the bucket exists.
@@ -49,11 +51,12 @@ loading. So, layer by layer (each directory with a pointer of its own):
 
   - **A layer the site lacks is held (SeaWise B-346).** Where R2 holds a
     layer's pointer and the site does not, that layer is left exactly as R2
-    has it. No step deletes a layer's folder, so in a run that restored a
-    carry every layer is there; one is missing only while a site regrows from
-    an empty restore (the cache down or evicted), when the measured stage has
-    no forecast, cloud, wind or nowcast yet, or a forecast job could not draw
-    them. Until batch 13 that layer went, as Pages dropped it, and a guard
+    has it. No step deletes a layer's folder, so a run that restored a whole
+    site's carry has every layer; one is missing only while a site regrows
+    from an empty restore (the cache down or evicted): the measured stage has
+    no forecast, cloud, wind or nowcast yet, a forecast job could not draw
+    them, and the runs after restore those partial carries until a render
+    fills them (the build reader's S2). Until batch 13 that layer went, as Pages dropped it, and a guard
     refused any site under half the bucket's files, which held all of R2,
     measured frames included, for about an hour while the carry regrew. The
     keep rule above makes a smaller site safe, so that guard is gone: R2 gets

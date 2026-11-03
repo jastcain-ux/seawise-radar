@@ -563,7 +563,7 @@ def main():
     if coverage:
         manifest["coverage"] = coverage
     # Whether Canada's radars are in NOAA's mosaic (B-345), under a key the installed builds ignore: `inMosaic` true
-    # when more than half of `canada.WITNESSES`' radars read covered at `observedTime`, and each witness by its
+    # when at most one of `canada.WITNESSES`' radars is absent at `observedTime`, and each witness by its
     # ECCC id. Its absence means nothing is known, never that Canada is in.
     if canada_seen:
         manifest["canada"] = canada_seen

@@ -117,6 +117,15 @@ def flashes_in(bucket, key):
             for a, o in zip(lat[keep], lon[keep])]
 
 
+def stamp_to_write(looked, previous_stamp, now):
+    """The stamp this run writes: now when a satellite delivered, else the previous one carried; None when there is
+    none to carry, and then nothing is written (B-346, the promise-check reader's S1): a fresh stamp on cells nobody
+    looked at is "what's here is current" over a failed feed (app L-05)."""
+    if looked:
+        return now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return previous_stamp or None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--minutes", type=int, default=30,
@@ -176,9 +185,15 @@ def main():
     # quiet sky; it saw nothing. Then the stamp must not advance: the app's
     # 30-minute staleness rule keys off generatedAt, and a fresh stamp on an
     # empty file is exactly "what's here is current" over a failed feed
-    # (app L-05). The previous stamp is carried forward when one exists (a
-    # true first run has nothing to carry and stamps now), the file says
-    # fetchFailed, and the run exits non-zero so the workflow records it.
+    # (app L-05). The previous stamp is carried forward when one exists, the
+    # file says fetchFailed, and the run exits non-zero so the workflow records
+    # it. With no stamp to carry (a first run, or a cache restore that found
+    # nothing, SeaWise B-346) nothing is written at all (`stamp_to_write`):
+    # until batch 13 such a run stamped empty cells now, and since B-346 R2
+    # takes a site whose measured stage regrows from nothing, so those empty
+    # cells would have gone over real strikes. With no index here the hosts
+    # keep the lightning they hold (R2 holds a layer the site lacks; Pages
+    # deploys no site that lacks one), and a phone ages it by its own stamp.
     # "Looked" means at least one satellite delivered files this run. The stamp
     # advances on that alone: the two satellites do not see the same water,
     # but a stale rule that hid live strikes from the working one thirty
@@ -200,7 +215,7 @@ def main():
         print(f"WARNING: read {files_read} files"
               f"{' after a listing failure' if listing_failed else ''}; "
               f"keeping the previous stamp {previous_stamp}"
-              f"{' (none to keep: first run)' if not previous_stamp else ''}", file=sys.stderr)
+              f"{' (none to keep: nothing written)' if not previous_stamp else ''}", file=sys.stderr)
     elif partial:
         quiet = [b for b, n in reads.items() if n == 0]
         print(f"WARNING: no files read from {', '.join(quiet)}; stamp advances on the "
@@ -214,7 +229,11 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
 
     span_lon, span_lat = CELL_SPAN
-    stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ") if looked or not previous_stamp else previous_stamp
+    stamp = stamp_to_write(looked, previous_stamp, now)
+    if stamp is None:
+        print("::error::lightning: no satellite delivered and there is no earlier stamp to carry (a first run, or "
+              "an empty cache restore): nothing written, so the hosts keep the lightning they hold (SeaWise B-346)")
+        return
     index, total_bytes = [], 0
 
     for name, west, south in CELL_ORIGINS:

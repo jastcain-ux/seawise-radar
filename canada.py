@@ -7,11 +7,14 @@ that radar's high beam, the coverage masks (B-33) do not catch it, and the radar
 no line where a Canadian radar is the only one that sees it low.
 
 So each measured run reads witness points from the newest step it read, the same grid the frames are drawn
-from: water near eight of the Canadian radars the app counts, more than 500 km from every NOAA radar in the
+from: points (land and lake alike) near eight of the Canadian radars the app counts, more than 500 km from every NOAA radar in the
 app's own table (`RadarReach.sites`) and inside MRMS's grid, so that only a Canadian radar can mark it covered.
 A radar is present when at least half its points read covered (-99 or an echo, not -999); the feed is in when
-more than half the witnesses are present. One radar down for maintenance does not take the others out; a lost
-feed reads absent at every witness. Read on NOAA's own files (the batch 13 lane, `b345/sample-2026-11-02.txt`):
+at most one witness is absent (MAY_BE_ABSENT). One radar down for maintenance does not take the others out; a
+lost feed reads absent at every witness; two absent read out. Not "more than half": only two witnesses (CASLA,
+CASRF) lie inside the box where the app counts Canada's radars (the other six are in its table but outside that
+box, so they change nothing on screen today and serve here as witnesses only), so the five western ones alone would have read the
+feed in while the radars near the Great Lakes were lost (the promise-check reader's S2). Read on NOAA's own files (the batch 13 lane, `b345/sample-2026-11-02.txt`):
 2023-06-01 and 2023-06-04, before that outage, 8 of 8 present; 2023-08-01, inside it, 0 of 8, every point -999;
 2023-12-15 and 2026-11-02 23:40Z, 8 of 8.
 
@@ -29,6 +32,8 @@ from coverage_mask import NO_COVERAGE_BELOW
 
 # A radar is present when at least this share of its points read covered.
 PRESENT_SHARE = 0.5
+# The feed is in while no more witnesses than this are absent.
+MAY_BE_ABSENT = 1
 
 WITNESSES = {
     # 42 points, 638 km or more from every NOAA radar, 90 km or less from the site
@@ -138,4 +143,4 @@ def in_mosaic(values, meta, witnesses=None):
         got = np.array(readings(values, meta, points), dtype=float)
         covered = int(np.sum(np.isfinite(got) & (got >= NO_COVERAGE_BELOW)))
         radars[radar] = covered >= PRESENT_SHARE * len(points)
-    return sum(radars.values()) * 2 > len(radars), radars
+    return sum(not present for present in radars.values()) <= MAY_BE_ABSENT, radars

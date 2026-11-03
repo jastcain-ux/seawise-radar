@@ -12,12 +12,17 @@ deployed, and Pages keeps its last whole site (Jason's "Keep last good", D-354
 (3)). R2 needs no such step: publish_r2.py holds a layer the site lacks exactly
 as R2 has it.
 
-In a run that restored a carry every layer is carried, so this never holds a
-deploy back there: it acts only while a site regrows from nothing.
+A run that restored a whole site's carry has every layer, so this never holds a
+deploy back there. It acts only while a site regrows from nothing: the run
+whose restore was empty, and the runs after it that restore its partial carries
+until a render fills the missing layer (a wind or cloud layer that failed to
+draw then waits for the next hour's forecast, about 75 minutes at most; the
+build reader's S1, put to Jason).
 
-Writes `whole=true` or `whole=false` to $GITHUB_OUTPUT and always exits 0. The
-workflow deploys unless it reads "false", so a check that broke never holds
-Pages back (as the carry check, B-331).
+Says a site that lacks a layer as an `::error::` line, so a Pages freeze that lasts shows red in every run's
+summary (the promise-check reader's note), and writes `whole=true` or `whole=false` to $GITHUB_OUTPUT. It always
+exits 0. The workflow deploys unless it reads "false", so a check that broke never holds Pages back (as the carry
+check, B-331).
 """
 import argparse
 import os
@@ -46,7 +51,7 @@ def main():
     args = ap.parse_args()
     lacks = missing(args.dir)
     if lacks:
-        print(f"::warning::this site lacks {', '.join(lacks)}: GitHub Pages keeps its last whole site this run; "
+        print(f"::error::this site lacks {', '.join(lacks)}: GitHub Pages keeps its last whole site this run; "
               "R2 holds those layers as it has them (SeaWise B-346)")
     else:
         print("every layer's pointer is here")

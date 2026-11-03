@@ -52,12 +52,18 @@ class FeedTests(unittest.TestCase):
         self.assertFalse(radars["CASRF"])
         self.assertEqual(sum(radars.values()), len(canada.WITNESSES) - 1)
 
-    def test_half_the_witnesses_down_reads_out(self):
-        down = sorted(canada.WITNESSES)[:len(canada.WITNESSES) // 2]
-        feed, radars = canada.in_mosaic(blank_out(grid(-99.0), down), META)
-        self.assertFalse(feed, "in only when more than half are present: the loud side")
-        up = sorted(canada.WITNESSES)[:len(canada.WITNESSES) // 2 - 1]
-        self.assertTrue(canada.in_mosaic(blank_out(grid(-99.0), up), META)[0])
+    def test_two_witnesses_down_read_out(self):
+        # The loud side: two absent is no longer a maintenance visit (the promise-check reader's S2).
+        feed, radars = canada.in_mosaic(blank_out(grid(-99.0), ["CASLA", "CASRF"]), META)
+        self.assertFalse(feed)
+        self.assertEqual(sum(radars.values()), len(canada.WITNESSES) - 2)
+        self.assertFalse(canada.in_mosaic(blank_out(grid(-99.0), ["CASPG", "CASMB"]), META)[0])
+
+    def test_the_western_witnesses_alone_never_read_the_feed_in(self):
+        # Only CASLA and CASRF lie inside the box where the app counts Canada's radars: the five western ones and
+        # Nova Scotia's present while those two are lost reads out, so Isle Royale stays grey.
+        self.assertFalse(canada.in_mosaic(blank_out(grid(-99.0), ["CASLA", "CASRF"]), META)[0])
+        self.assertTrue(canada.in_mosaic(blank_out(grid(-99.0), ["CASLA"]), META)[0])
 
     def test_a_radar_is_present_with_half_its_points_covered_and_absent_with_fewer(self):
         radar = "CASCV"
@@ -69,7 +75,7 @@ class FeedTests(unittest.TestCase):
 
     def test_a_grid_that_does_not_reach_the_witnesses_reads_out(self):
         # A grid laid out elsewhere (a cropped or moved mosaic): every point outside it, so nothing is known.
-        meta = dict(META, Nj=200)                     # 54.995N down to 45N only: the eastern witnesses still inside
+        meta = dict(META, Nj=200)                     # 54.995N down to 45N only: every witness still inside
         meta_south = dict(META, latitudeOfFirstGridPointInDegrees=40.0, Nj=400)
         self.assertFalse(canada.in_mosaic(np.full((400, META["Ni"]), -99.0), meta_south)[0])
         self.assertTrue(canada.in_mosaic(np.full((200, META["Ni"]), -99.0), meta)[0])

@@ -336,7 +336,7 @@ class WorkflowReplayTests(unittest.TestCase):
 
     def test_the_measured_job_runs_the_new_modules_tests(self):
         line = next(l for l in self.jobs["measured"]["text"].split("\n") if "python -m unittest" in l)
-        for module in ("test_site_check", "test_canada"):
+        for module in ("test_site_check", "test_canada", "test_lightning"):
             self.assertIn(module, line.split())
 
     def test_a_failed_measured_job_publishes_nothing(self):

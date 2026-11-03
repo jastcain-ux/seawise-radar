@@ -46,7 +46,7 @@ class SiteCheckTests(unittest.TestCase):
     def test_a_carried_site_is_whole(self):
         printed, output, code = run(site(WHOLE))
         self.assertEqual((output, code), ("whole=true\n", 0))
-        self.assertNotIn("::warning::", printed)
+        self.assertNotIn("::error::", printed)
 
     def test_the_measured_site_after_an_empty_restore_is_not(self):
         # What the measured job holds when the restore found nothing: its own frames and lightning, nothing else.
@@ -54,8 +54,13 @@ class SiteCheckTests(unittest.TestCase):
         self.assertEqual((output, code), ("whole=false\n", 0), "it never fails the job")
         for layer in ("manifest.json", "nowcast/manifest.json", "cloud/manifest.json", "wind/manifest.json"):
             self.assertIn(layer, printed)
-        self.assertIn("::warning::", printed)
+        self.assertIn("::error::", printed, "a freeze that lasts shows red in the summary")
         self.assertIn("B-346", printed)
+
+    def test_the_six_layers(self):
+        # Pinned whole, so a layer dropped from the list fails here (the build reader's N3).
+        self.assertEqual(s.LAYERS, ("manifest.json", "observed/manifest.json", "nowcast/manifest.json",
+                                    "cloud/manifest.json", "wind/manifest.json", "lightning/index.json"))
 
     def test_each_layer_alone_missing_is_caught(self):
         for layer in s.LAYERS:
