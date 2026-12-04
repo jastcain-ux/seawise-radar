@@ -19,11 +19,12 @@
 # answer (grib_cache.py, HRRR_CACHE_DIR), so the regional pictures, and on the whole
 # hours the wind and cloud, read the bytes the close cells fetched.
 #
-# No Actions cache: each run draws its whole set into a fresh folder, and
-# publish_r2.py judges every delete on R2's own listing with the keep rule
-# (KEEP_RULES, B-331), which keeps the set a phone may hold until 135 minutes after
-# its replacement. The prune lines stay, so test_workflow pins them to KEEP_RULES; in
-# a fresh folder they find nothing to remove.
+# No carry in the Actions cache (pip's own cache aside): each run draws its
+# whole set into a fresh folder, and publish_r2.py judges every delete on R2's
+# own listing with the keep rule (KEEP_RULES, B-331), which keeps the set a phone
+# may hold until 135 minutes after its replacement. The prune lines stay, so
+# test_workflow pins them to KEEP_RULES; in a fresh folder they find nothing to
+# remove.
 #
 # No GitHub Pages: no build that reads Pages reads the far tier (D-199). The
 # installed builds read nothing under forecast-far/; the twelve-hour view is the next
@@ -67,7 +68,7 @@ jobs:
         run: pip install -r requirements.txt -r requirements-r2.txt
 
       - name: Unit tests for the renderer maths, the gates and the publisher
-        run: python -m unittest test_cells test_render test_gate test_far test_far_gate test_prune test_publish_r2
+        run: python -m unittest test_cells test_render test_gate test_far test_far_gate test_prune test_publish_r2 test_r2_listing
 
       # radar.yml's two questions (far_gate.py), asked again: a start queued behind
       # another for the same run finds the set current and draws nothing. The run

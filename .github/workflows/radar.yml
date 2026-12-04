@@ -350,7 +350,8 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run forecast-regional.yml --ref "${{ github.ref_name }}" -f run="$(cat hrrr-run.txt)"
+          REF: ${{ github.ref_name }}
+        run: gh workflow run forecast-regional.yml --ref "$REF" -f run="$(cat hrrr-run.txt)"
 
       # Wind vectors, only when the forecast frames were re-rendered — both
       # come from the same HRRR run, so re-pulling wind on a tick that skipped
@@ -381,8 +382,9 @@ jobs:
       # f15 (far_gate.py)? forecast-far.yml asks again at its start. The check
       # holds no token; the dispatch step holds it and runs no Python. Each is
       # bounded at two minutes and continue-on-error, so a failed or slow check
-      # starts nothing and holds this job back by four minutes at most (seconds
-      # on a normal tick).
+      # starts nothing and holds this job back two minutes at most; a slow check
+      # that still says draw, then a slow dispatch, four (seconds on a normal
+      # tick).
       - name: Ask whether the far tier needs drawing
         id: far
         continue-on-error: true

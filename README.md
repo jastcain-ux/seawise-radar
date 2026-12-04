@@ -261,7 +261,10 @@ run up to the app's three-hour stale bound.
   under new names. No GitHub Pages.
 - **The main publishes never list it.** With `--ignore-prefix`, `publish_r2.py`
   lists the bucket's top level and then only the folders not ignored, so the
-  regional and far tiers' keys add nothing to the measured radar's publish.
+  regional and far tiers' keys are never fetched. Each small folder costs a
+  request of its own, so a listing makes about as many requests as before the
+  far tier (about 14 against 12; listing the far tier would have made about 19).
+  `test_r2_listing.py` checks it through a real boto3 client.
 
 ```bash
 HRRR_RUN=2026120413 HRRR_CACHE_DIR=/tmp/hrrr python render.py --leads far --out out/forecast-far

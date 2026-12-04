@@ -251,7 +251,7 @@ def remote_files(client, bucket, prefix="", ignore=()):
             if not any(obj["Key"].startswith(p) for p in ignore):
                 out[obj["Key"]] = obj["ETag"].strip('"')
         folders += [p["Prefix"] for p in page.get("CommonPrefixes", [])]
-    for folder in folders:
+    for folder in dict.fromkeys(folders):  # once each, should a listing ever repeat one across pages (R2 did, 2022)
         if any(folder.startswith(p) for p in ignore):
             continue
         out.update(listed(client, bucket, folder, ignore))

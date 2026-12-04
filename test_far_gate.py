@@ -263,6 +263,24 @@ class MainTests(unittest.TestCase):
         written, _, _ = self.run_main(["--run", RUN], Net(far_answer=None, f15=False))
         self.assertEqual(written, f"draw=false\nrun={RUN}\n")
 
+    def test_run_as_radar_yml_runs_it_every_tick(self):
+        # The exact line in radar.yml's forecast job (test_workflow pins it there): the near run from the job's own
+        # manifest (the re-check reader's note 3: a renamed option would fail every tick, quietly).
+        import render
+        import gate
+        with tempfile.TemporaryDirectory() as d:
+            near = os.path.join(d, "manifest.json")
+            with open(near, "w") as f:
+                json.dump({"runTime": "2026-12-04T13:00:00Z"}, f)
+            whole = far_set()
+            whole.update(gate.style_now(render))
+            written, printed, _ = self.run_main(["--near-manifest", near], Net(far_answer=whole))
+            self.assertEqual(written, f"draw=false\nrun={RUN}\n")
+            older = far_set(run="2026-12-04T12:00:00Z")
+            older.update(gate.style_now(render))
+            written, printed, _ = self.run_main(["--near-manifest", near], Net(far_answer=older))
+            self.assertEqual(written, f"draw=true\nrun={RUN}\n")
+
 
 class Answer:
     def __init__(self, body):
@@ -327,8 +345,10 @@ class ReadingTests(unittest.TestCase):
         # Three answers, told apart: yes, not yet (a 404), and no answer at all, which is said.
         a, b = "https://nomads/x.wrfsubhf15.grib2.idx", "https://nomads/x.wrfsfcf15.grib2.idx"
         self.assertIs(far_gate.published([a, b], opener_for({a: b"1", b: b"1"}, [])), True)
-        self.assertIs(far_gate.published([a, b], opener_for({a: b"1", b: 404}, [])), False)
-        self.assertIs(far_gate.published([a, b], opener_for({a: 404, b: b"1"}, [])), False)
+        for answers in ({a: b"1", b: 404}, {a: 404, b: b"1"}):
+            answer, printed = self.quietly(lambda: far_gate.published([a, b], opener_for(answers, [])))
+            self.assertIs(answer, False, answers)
+            self.assertEqual(printed, "", "not yet is no fault: every tick between a near run and its f15 says it")
         for bad in (503, urllib.error.URLError("down")):
             answer, printed = self.quietly(lambda: far_gate.published([a, b], opener_for({a: b"1", b: bad}, [])))
             self.assertIsNone(answer, bad)

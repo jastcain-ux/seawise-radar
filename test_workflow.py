@@ -431,6 +431,15 @@ class FarDispatchTests(unittest.TestCase):
                       "the run reaches the shell through the environment, never pasted into the command")
         self.assertIn("REF: ${{ github.ref_name }}", self.start["text"], "and the branch name too")
 
+    def test_both_dispatches_take_the_branch_through_the_environment(self):
+        # No value of GitHub's pasted into a dispatch's shell line (the re-check reader's note 5).
+        regional = self.steps[self.names.index("Start the regional tier's workflow for the same run")]
+        for step in (regional, self.start):
+            run = next(l for l in step["text"].split("\n") if l.strip().startswith("run:"))
+            self.assertNotIn("${{", run, step["name"])
+            self.assertIn('--ref "$REF"', run, step["name"])
+            self.assertIn("REF: ${{ github.ref_name }}", step["text"], step["name"])
+
     def test_the_dispatch_replayed(self):
         on = {"success()": True, "failure()": False, "cancelled()": False, "always()": True}
         for draw, started in (("true", True), ("false", False), ("", False), ("TRUE", True)):
@@ -526,7 +535,7 @@ class FarWorkflowTests(unittest.TestCase):
 
     def test_its_tests_run_before_it_draws(self):
         line = next(l for l in self.jobs["far"]["text"].split("\n") if "python -m unittest" in l)
-        for module in ("test_far", "test_far_gate", "test_render", "test_prune", "test_publish_r2"):
+        for module in ("test_far", "test_far_gate", "test_render", "test_prune", "test_publish_r2", "test_r2_listing"):
             self.assertIn(module, line.split())
         self.assertLess(self.names.index("Unit tests for the renderer maths, the gates and the publisher"),
                         self.names.index("Ask again whether the far tier needs drawing"))
