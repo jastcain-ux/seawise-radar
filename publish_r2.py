@@ -97,12 +97,14 @@ publish would see the far tier as layers its site lacks: since B-346 it holds
 them as R2 has them, but warns of them every tick, and before B-346 it would
 have deleted them; test_workflow pins the line on all three publishes.
 
-**An ignored folder is never listed** (the far tier's reader, S2). The main
-publishes list the bucket twice; listing every key and dropping the ignored
-ones afterwards would fetch the regional tier's and the far tier's thousands of
-keys each time, a few seconds more before the measured frames go up. So with
-no prefix and an ignore list, the bucket's top level is listed first (its own
-keys and its folders) and then only the folders not ignored.
+The main publishes still list the whole bucket and drop the ignored keys
+afterwards, the regional and far tiers' included: with the far tier about
+seven more list requests each time a publish lists (twice), a second or two in
+all, by the re-check reader's estimate. A folder-by-folder
+listing that skipped them was built and set aside (SeaWise D-449 item 11):
+R2 had never answered this repo's publishes a `Delimiter` listing, and one
+that dropped entries while a carry was lost or a site regrew would have let
+these guards put an older manifest back and delete pictures phones show.
 """
 import argparse
 import datetime
@@ -238,28 +240,7 @@ def local_files(root):
 
 def remote_files(client, bucket, prefix="", ignore=()):
     """Every object in the bucket (under `prefix`, if given) as key -> ETag without its quotes,
-    leaving out keys under any of `ignore`.
-
-    With no prefix and an ignore list, the top level is listed first and a folder under an ignored prefix is
-    never listed at all: the same answer, without fetching another workflow's keys (see the note at the top).
-    """
-    if prefix or not ignore:
-        return listed(client, bucket, prefix, ignore)
-    out, folders = {}, []
-    for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Delimiter="/"):
-        for obj in page.get("Contents", []):
-            if not any(obj["Key"].startswith(p) for p in ignore):
-                out[obj["Key"]] = obj["ETag"].strip('"')
-        folders += [p["Prefix"] for p in page.get("CommonPrefixes", [])]
-    for folder in dict.fromkeys(folders):  # once each, should a listing ever repeat one across pages (R2 did, 2022)
-        if any(folder.startswith(p) for p in ignore):
-            continue
-        out.update(listed(client, bucket, folder, ignore))
-    return out
-
-
-def listed(client, bucket, prefix="", ignore=()):
-    """Every object under `prefix` (the whole bucket when blank) as key -> ETag, leaving out keys under `ignore`."""
+    leaving out keys under any of `ignore`."""
     out = {}
     kwargs = {"Bucket": bucket}
     if prefix:

@@ -39,8 +39,6 @@ class FakeBucket:
         self.in_flight = 0
         self.most_in_flight = 0
         self.delete_tries = {}
-        self.listings = []                  # (Prefix, Delimiter) of every listing asked
-        self.listed = []                    # every key a listing returned
 
     def get_object(self, Bucket, Key):
         if self.fail_get:
@@ -53,32 +51,11 @@ class FakeBucket:
         bucket = self
 
         class Pager:
-            def paginate(self, Bucket, Prefix="", Delimiter=None):
-                """S3's ListObjectsV2 rules, as boto3 hands the pages back: entries in key order, a key with the
-                delimiter past the prefix rolled up into its folder (counted once, where its first key falls), and
-                an empty "Contents" or "CommonPrefixes" left out of the page altogether (the re-check reader's S-1:
-                a fake that always sent both let `page["Contents"]` pass, which would crash on R2)."""
-                bucket.listings.append((Prefix, Delimiter))
-                items = []
-                for k in sorted((k for k in bucket.objects if k.startswith(Prefix)), key=lambda k: k.encode()):
-                    rest = k[len(Prefix):]
-                    if Delimiter and Delimiter in rest:
-                        folder = Prefix + rest[:rest.index(Delimiter) + len(Delimiter)]
-                        if not items or items[-1] != ("folder", folder):
-                            items.append(("folder", folder))
-                    else:
-                        items.append(("key", k))
-                        bucket.listed.append(k)
-                for i in range(0, max(len(items), 1), 2):  # small pages, so paging is exercised
-                    page, chunk = {}, items[i:i + 2]
-                    contents = [{"Key": k, "ETag": '"%s"' % hashlib.md5(bucket.objects[k]).hexdigest()}
-                                for kind, k in chunk if kind == "key"]
-                    folders = [{"Prefix": f} for kind, f in chunk if kind == "folder"]
-                    if contents:
-                        page["Contents"] = contents
-                    if folders:
-                        page["CommonPrefixes"] = folders
-                    yield page
+            def paginate(self, Bucket, Prefix=""):
+                keys = sorted(k for k in bucket.objects if k.startswith(Prefix))
+                for i in range(0, len(keys), 2):  # small pages, so paging is exercised
+                    yield {"Contents": [{"Key": k, "ETag": '"%s"' % hashlib.md5(bucket.objects[k]).hexdigest()}
+                                        for k in keys[i:i + 2]]}
         return Pager()
 
     def put_object(self, Bucket, Key, Body, ContentType, CacheControl):
@@ -833,37 +810,6 @@ class FarTierTests(unittest.TestCase):
         self.publish(bucket, self.far_site(0), 75)
         for key, body in newer.items():
             self.assertEqual(bucket.objects[key], body, key)
-
-    def test_the_main_publish_never_lists_the_regional_or_far_keys(self):
-        # The far tier's reader, S2: every far key in each main listing would add pages before the measured frames go up.
-        bucket = FakeBucket(BASE)
-        self.assertEqual(self.publish(bucket, self.far_site(0), 10), 0)
-        bucket.objects["forecast-regional/manifest.json"] = b'{"frames":[]}'
-        bucket.listed.clear()
-        bucket.listings.clear()
-        self.assertEqual(p.publish(bucket, "b", site(BASE), log=quiet, ignore=("forecast-regional/", "forecast-far/")), 0)
-        self.assertTrue(bucket.listed, "it listed")
-        self.assertFalse([k for k in bucket.listed if k.startswith(("forecast-far/", "forecast-regional/"))])
-        self.assertIn(("", "/"), bucket.listings)
-        self.assertFalse([pre for pre, _ in bucket.listings if pre.startswith(("forecast-far", "forecast-regional"))])
-
-    def test_listing_by_folder_answers_as_listing_everything(self):
-        objects = dict(BASE)
-        objects.update(self.far_site(0))
-        objects.update({"forecast-far/" + k: v for k, v in self.far_site(1).items()})
-        objects.update({"forecast-regional/manifest.json": b"{}", "forecast-regional/r-refc-0015-x.png": b"r",
-                        "forecasting.png": b"a root key that only looks like a prefix", "a/b/c/deep.json": b"{}",
-                        "wind/manifest.json": b"{}", "wind/x-wind-0060-20261204T1300Z.png": b"w",
-                        "/lead.json": b"a leading slash", "a//b": b"a doubled slash", "x/": b"a folder marker",
-                        "forecast-far": b"a root key named as a folder"})
-        ignores = ((), ("forecast-regional/",), ("forecast-regional/", "forecast-far/"), ("forecast-far/wind/",),
-                   ("forecast",), ("a/b/",), ("/",), ("x/",))
-        for bucket in (FakeBucket(objects), FakeBucket({}), FakeBucket({"only.json": b"{}"}), FakeBucket({"f/g": b"1"})):
-            for ignore in ignores:
-                self.assertEqual(p.remote_files(bucket, "b", "", ignore), p.listed(bucket, "b", "", ignore),
-                                 (sorted(bucket.objects)[:3], ignore))
-        bucket = FakeBucket(objects)
-        self.assertEqual(p.remote_files(bucket, "b", "forecast-far/", ()), p.listed(bucket, "b", "forecast-far/", ()))
 
     def test_the_keep_rules_name_all_four_far_layers(self):
         for layer in ("forecast-far/", "forecast-far/regional/", "forecast-far/wind/", "forecast-far/cloud/"):

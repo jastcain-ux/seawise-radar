@@ -68,7 +68,7 @@ jobs:
         run: pip install -r requirements.txt -r requirements-r2.txt
 
       - name: Unit tests for the renderer maths, the gates and the publisher
-        run: python -m unittest test_cells test_render test_gate test_far test_far_gate test_prune test_publish_r2 test_r2_listing
+        run: python -m unittest test_cells test_render test_gate test_far test_far_gate test_prune test_publish_r2
 
       # radar.yml's two questions (far_gate.py), asked again: a start queued behind
       # another for the same run finds the set current and draws nothing. The run

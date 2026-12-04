@@ -535,7 +535,7 @@ class FarWorkflowTests(unittest.TestCase):
 
     def test_its_tests_run_before_it_draws(self):
         line = next(l for l in self.jobs["far"]["text"].split("\n") if "python -m unittest" in l)
-        for module in ("test_far", "test_far_gate", "test_render", "test_prune", "test_publish_r2", "test_r2_listing"):
+        for module in ("test_far", "test_far_gate", "test_render", "test_prune", "test_publish_r2"):
             self.assertIn(module, line.split())
         self.assertLess(self.names.index("Unit tests for the renderer maths, the gates and the publisher"),
                         self.names.index("Ask again whether the far tier needs drawing"))

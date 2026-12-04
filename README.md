@@ -259,12 +259,13 @@ run up to the app's three-hour stale bound.
   replacement, and is given ten minutes (`--deadline 600`), not the main
   workflow's two: nothing waits on this group, and each run puts its whole set
   under new names. No GitHub Pages.
-- **The main publishes never list it.** With `--ignore-prefix`, `publish_r2.py`
-  lists the bucket's top level and then only the folders not ignored, so the
-  regional and far tiers' keys are never fetched. Each small folder costs a
-  request of its own, so a listing makes about as many requests as before the
-  far tier (about 14 against 12; listing the far tier would have made about 19).
-  `test_r2_listing.py` checks it through a real boto3 client.
+- **What it costs the main publishes:** they list the whole bucket and drop
+  the far tier's keys afterwards, as they do the regional tier's: about seven
+  more list requests each time a publish lists (twice), a second or two in all
+  (an estimate). A folder-by-folder listing that
+  skipped them was built and set aside: it was a listing mode R2 had never
+  answered these publishes, and a fault in it during a lost carry could have
+  put an older manifest back (SeaWise D-449 item 11).
 
 ```bash
 HRRR_RUN=2026120413 HRRR_CACHE_DIR=/tmp/hrrr python render.py --leads far --out out/forecast-far
