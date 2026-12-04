@@ -120,14 +120,18 @@ class NowcastJobTests(unittest.TestCase):
         self.assertEqual(self.jobs["r2-full"]["needs"], ["forecast", "r2-nowcast"])
         self.assertIn("!cancelled()", self.jobs["r2-full"]["if"])
 
-    def test_every_r2_publish_leaves_the_regional_tier_alone(self):
+    def test_every_r2_publish_leaves_the_regional_and_far_tiers_alone(self):
+        # The far tier (D-447) is another workflow's, under its own prefix: all three main publishes must pass
+        # it over, or each would hold it as a layer its site lacks and warn every tick (before B-346, delete it).
         for name in ("r2-measured", "r2-nowcast", "r2-full"):
-            self.assertIn("python publish_r2.py --dir site --ignore-prefix forecast-regional/",
-                          self.jobs[name]["text"], name)
+            lines = [l.strip() for l in self.jobs[name]["text"].split("\n") if "publish_r2.py" in l and "run:" in l]
+            self.assertEqual(lines, ["run: python publish_r2.py --dir site --ignore-prefix forecast-regional/ "
+                                     "--ignore-prefix forecast-far/"], name)
 
     def test_every_job_runs_on_the_pinned_image(self):
-        for name, job in self.jobs.items():
-            self.assertIn("runs-on: ubuntu-24.04", job["text"], name)
+        for path in ("radar.yml", "forecast-regional.yml", "forecast-far.yml"):
+            for name, job in jobs_of(os.path.join(".github", "workflows", path)).items():
+                self.assertIn("runs-on: ubuntu-24.04", job["text"], f"{path} {name}")
 
 
 # ---- A local replay of the workflow's logic (Actions cannot be run here) ----
@@ -336,7 +340,7 @@ class WorkflowReplayTests(unittest.TestCase):
 
     def test_the_measured_job_runs_the_new_modules_tests(self):
         line = next(l for l in self.jobs["measured"]["text"].split("\n") if "python -m unittest" in l)
-        for module in ("test_site_check", "test_canada", "test_lightning"):
+        for module in ("test_site_check", "test_canada", "test_lightning", "test_far", "test_far_gate"):
             self.assertIn(module, line.split())
 
     def test_a_failed_measured_job_publishes_nothing(self):
@@ -390,6 +394,142 @@ class WorkflowReplayTests(unittest.TestCase):
         self.assertEqual(run("", None, "true"), (False, False, False), "a check that crashed wrote nothing")
 
 
+class FarDispatchTests(unittest.TestCase):
+    """radar.yml's forecast job starts the far tier by a check on every tick (SeaWise D-447, plan section 3.3)."""
+
+    def setUp(self):
+        self.steps = steps_of(jobs_of(os.path.join(".github", "workflows", "radar.yml"))["forecast"]["text"])
+        self.names = [s["name"] for s in self.steps]
+        self.check = self.steps[self.names.index("Ask whether the far tier needs drawing")]
+        self.start = self.steps[self.names.index("Start the far tier's workflow for the near tier's run")]
+
+    def test_the_check_runs_every_tick_after_the_near_render_and_before_the_prune(self):
+        self.assertIsNone(self.check["if"], "every tick: f15 usually lands after the near render's own tick")
+        self.assertLess(self.names.index("Render cloud cover with the forecast"),
+                        self.names.index("Ask whether the far tier needs drawing"))
+        self.assertEqual(self.names.index("Ask whether the far tier needs drawing") + 1,
+                         self.names.index("Start the far tier's workflow for the near tier's run"))
+        self.assertLess(self.names.index("Start the far tier's workflow for the near tier's run"),
+                        self.names.index("Prune forecast frames the timeline can no longer reach, an hour after "
+                                         "they are replaced"))
+        self.assertIn("run: python far_gate.py --near-manifest public/manifest.json", self.check["text"])
+        self.assertEqual(self.check["id"], "far")
+
+    def test_a_failed_or_slow_check_never_holds_the_job_or_the_measured_radar_back(self):
+        for step in (self.check, self.start):
+            self.assertIn("continue-on-error: true", step["text"], step["name"])
+            self.assertIn("timeout-minutes: 2", step["text"], step["name"])
+
+    def test_only_the_dispatch_holds_the_token_and_it_runs_no_python(self):
+        self.assertNotIn("GH_TOKEN", self.check["text"])
+        self.assertIn("GH_TOKEN: ${{ github.token }}", self.start["text"])
+        self.assertNotIn("python", self.start["text"])
+        self.assertEqual(self.start["if"], "steps.far.outputs.draw == 'true'")
+        self.assertIn('run: gh workflow run forecast-far.yml --ref "${{ github.ref_name }}" -f run="$RUN"',
+                      self.start["text"])
+        self.assertIn("RUN: ${{ steps.far.outputs.run }}", self.start["text"],
+                      "the run reaches the shell through the environment, never pasted into the command")
+
+    def test_the_dispatch_replayed(self):
+        on = {"success()": True, "failure()": False, "cancelled()": False, "always()": True}
+        for draw, started in (("true", True), ("false", False), ("", False), ("TRUE", True)):
+            self.assertEqual(evaluate(self.start["if"], {"steps.far.outputs.draw": draw}, on), started, draw)
+
+
+class FarWorkflowTests(unittest.TestCase):
+    """forecast-far.yml: the far tier's own workflow (SeaWise D-447, plan sections 3.2 to 3.5)."""
+
+    PATH = os.path.join(".github", "workflows", "forecast-far.yml")
+    RENDERS = ("Render the far radar, close cells and national frame",
+               "Render the far radar's regional pictures from the same downloads",
+               "Render far wind, hours 7 to 15", "Render far cloud, hours 7 to 15")
+
+    def setUp(self):
+        with open(os.path.join(HERE, self.PATH)) as f:
+            self.text = f.read()
+        self.jobs = jobs_of(self.PATH)
+        self.steps = steps_of(self.jobs["far"]["text"])
+        self.names = [s["name"] for s in self.steps]
+
+    def step(self, name):
+        return self.steps[self.names.index(name)]
+
+    def test_it_is_dispatched_only_with_its_own_group_never_the_measured_radars(self):
+        self.assertIn("on:\n  workflow_dispatch:\n", self.text)
+        self.assertNotIn("schedule:", self.text)
+        self.assertIn("concurrency:\n  group: seawise-radar-forecast-far\n  cancel-in-progress: false\n", self.text)
+        self.assertNotIn("helmcast-radar", self.text)
+
+    def test_one_job_on_the_pinned_image_inside_25_minutes_holding_read_only(self):
+        self.assertEqual(list(self.jobs), ["far"])
+        self.assertIn("timeout-minutes: 25", self.jobs["far"]["text"])
+        self.assertIn("\npermissions:\n  contents: read\n\n", self.text)
+        for forbidden in ("actions: write", "pages: write", "id-token", "contents: write", "GH_TOKEN",
+                          "github.token", "actions/cache", "upload-pages-artifact"):
+            self.assertNotIn(forbidden, self.text, forbidden)
+        self.assertIn("persist-credentials: false", self.step("actions/checkout@v4")["text"])
+
+    def test_it_asks_again_before_anything_is_drawn_and_draws_only_on_yes(self):
+        check = self.step("Ask again whether the far tier needs drawing")
+        self.assertEqual(check["id"], "check")
+        self.assertIsNone(check["if"])
+        self.assertNotIn("continue-on-error", check["text"], "a broken check is red, and draws nothing")
+        self.assertIn('run: python far_gate.py --run "$RUN" --near-url https://radar.seawiseweather.com/manifest.json',
+                      check["text"])
+        self.assertIn("RUN: ${{ inputs.run }}", check["text"])
+        after = self.names[self.names.index("Ask again whether the far tier needs drawing") + 1:]
+        self.assertEqual(after, list(self.RENDERS) + [
+            "Prune pictures the timeline can no longer reach, an hour after they are replaced",
+            "Publish the far tier to R2 under its own prefix"])
+        for name in after:
+            self.assertEqual(self.step(name)["if"], "steps.check.outputs.draw == 'true'", name)
+
+    def test_no_value_from_outside_is_pasted_into_a_command(self):
+        for line in self.text.split("\n"):
+            if line.strip().startswith("run:") or line.startswith("          python"):
+                self.assertNotIn("${{", line, line)
+
+    def test_every_product_draws_the_checked_run_through_one_local_copy(self):
+        for name in self.RENDERS:
+            text = self.step(name)["text"]
+            self.assertIn("HRRR_RUN: ${{ steps.check.outputs.run }}", text, name)
+            self.assertIn("HRRR_CACHE_DIR: ${{ runner.temp }}/hrrr", text, name)
+            self.assertIn("--leads far", text, name)
+        self.assertIn("run: python render.py --leads far --out site/forecast-far",
+                      self.step(self.RENDERS[0])["text"])
+        self.assertIn("run: python render.py --leads far --regional --out site/forecast-far/regional",
+                      self.step(self.RENDERS[1])["text"])
+        self.assertIn("run: python wind.py --leads far --out site/forecast-far/wind", self.step(self.RENDERS[2])["text"])
+        self.assertIn("run: python cloud.py --leads far --out site/forecast-far/cloud",
+                      self.step(self.RENDERS[3])["text"])
+
+    def test_the_close_set_is_required_and_the_other_layers_are_not(self):
+        self.assertNotIn("continue-on-error", self.step(self.RENDERS[0])["text"],
+                         "no close set, no far manifest: nothing published, the next tick tries again")
+        for name in self.RENDERS[1:]:
+            self.assertIn("continue-on-error: true", self.step(name)["text"], name)
+
+    def test_it_publishes_under_its_prefix_and_only_that_step_holds_the_keys(self):
+        publish = self.step("Publish the far tier to R2 under its own prefix")
+        self.assertIn("run: python publish_r2.py --dir site/forecast-far --prefix forecast-far/", publish["text"])
+        self.assertEqual(self.text.count("secrets."), 3)
+        for key in ("R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
+            self.assertIn(f"{key}: ${{{{ secrets.{key} }}}}", publish["text"])
+
+    def test_it_prunes_all_four_layers_from_replacement(self):
+        prune = self.step("Prune pictures the timeline can no longer reach, an hour after they are replaced")["text"]
+        for d in ("site/forecast-far", "site/forecast-far/regional", "site/forecast-far/wind",
+                  "site/forecast-far/cloud"):
+            self.assertIn(f"python prune.py --dir {d} --keep-newer-than 135 --from-replacement\n", prune + "\n", d)
+
+    def test_its_tests_run_before_it_draws(self):
+        line = next(l for l in self.jobs["far"]["text"].split("\n") if "python -m unittest" in l)
+        for module in ("test_far", "test_far_gate", "test_render", "test_prune", "test_publish_r2"):
+            self.assertIn(module, line.split())
+        self.assertLess(self.names.index("Unit tests for the renderer maths, the gates and the publisher"),
+                        self.names.index("Ask again whether the far tier needs drawing"))
+
+
 class KeepRuleTests(unittest.TestCase):
     """publish_r2.KEEP_RULES is the prune's keep rule as the workflows run it (B-331): one fact, pinned in both places."""
 
@@ -399,7 +539,8 @@ class KeepRuleTests(unittest.TestCase):
         import publish_r2
         found = {}
         for path, root in ((os.path.join(".github", "workflows", "radar.yml"), "public"),
-                           (os.path.join(".github", "workflows", "forecast-regional.yml"), "site")):
+                           (os.path.join(".github", "workflows", "forecast-regional.yml"), "site"),
+                           (os.path.join(".github", "workflows", "forecast-far.yml"), "site")):
             with open(os.path.join(HERE, path)) as f:
                 for d, minutes, flags in self.PRUNE.findall(f.read()):
                     self.assertTrue(d == root or d.startswith(root + "/"), d)

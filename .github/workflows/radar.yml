@@ -126,7 +126,7 @@ jobs:
       # Measured radar, every run. Cheap: one or two new frames per run,
       # about 1.5 MB in and 400 KB out each.
       - name: Unit tests for the renderer maths
-        run: python -m unittest test_cells test_nowcast test_render test_steps test_gate test_prune test_workflow test_coverage_mask test_carry_check test_site_check test_canada test_lightning
+        run: python -m unittest test_cells test_nowcast test_render test_steps test_gate test_far test_far_gate test_prune test_workflow test_coverage_mask test_carry_check test_site_check test_canada test_lightning
 
       - name: Render measured frames
         run: python observed.py --out public/observed
@@ -370,6 +370,33 @@ jobs:
         continue-on-error: true
         run: python cloud.py --out public/cloud
 
+      # The far tier (SeaWise D-447: the twelve-hour view's leads f09:15 to f15, and
+      # wind and cloud f07 to f15) renders in a workflow of its own,
+      # forecast-far.yml, never in this one: this workflow's group holds the next
+      # timer start until every job of a run has ended, and its render ticks
+      # already run past the 15-minute slot (B-413). Its last files (f15) land 7 to
+      # 12 minutes after f09, this job's last lead, so it is started by a check on
+      # every tick, not with this job's render: has NOMADS the near run's f15, and
+      # does R2's far manifest need drawing by gate.decide's own test (far_gate.py)?
+      # forecast-far.yml asks again at its start. The check holds no token; the
+      # dispatch step holds it and runs no Python. Both are bounded and
+      # continue-on-error, so a failed or slow check starts nothing and holds this
+      # job back by two minutes at most.
+      - name: Ask whether the far tier needs drawing
+        id: far
+        continue-on-error: true
+        timeout-minutes: 2
+        run: python far_gate.py --near-manifest public/manifest.json
+
+      - name: Start the far tier's workflow for the near tier's run
+        if: steps.far.outputs.draw == 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ steps.far.outputs.run }}
+        run: gh workflow run forecast-far.yml --ref "${{ github.ref_name }}" -f run="$RUN"
+
       # A forecast name's stamp is its publication (render.py `_PUB`), and the gate
       # publishes about once an hour, so a window of 60 removed the previous set in
       # the very run that replaced it (the build reader, 2026-10-13). 135 is one
@@ -540,7 +567,7 @@ jobs:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: python publish_r2.py --dir site --ignore-prefix forecast-regional/
+        run: python publish_r2.py --dir site --ignore-prefix forecast-regional/ --ignore-prefix forecast-far/
 
   # The measured half with the new nowcast (B-20), after the measured copy:
   # this site is a superset of that one. Only R2 gets this stage (above).
@@ -581,7 +608,7 @@ jobs:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: python publish_r2.py --dir site --ignore-prefix forecast-regional/
+        run: python publish_r2.py --dir site --ignore-prefix forecast-regional/ --ignore-prefix forecast-far/
 
   r2-full:
     # After the nowcast copy and the measured copy, never before them, as
@@ -624,4 +651,4 @@ jobs:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: python publish_r2.py --dir site --ignore-prefix forecast-regional/
+        run: python publish_r2.py --dir site --ignore-prefix forecast-regional/ --ignore-prefix forecast-far/

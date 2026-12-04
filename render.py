@@ -28,7 +28,12 @@ Honesty rules that are not optional
 - The manifest carries the model run time, so the app can show how old the
   forecast is. A six-hour outlook from a run that stopped updating four hours
   ago is not a six-hour outlook.
-- Below 5 dBZ is transparent. Drizzle nobody can feel must not paint the bay.
+- Below 15 dBZ is transparent (`RAMP`'s first stop). Drizzle nobody can feel
+  must not paint the bay.
+
+The far tier (SeaWise D-447, D-448) is this script with `--leads far`: leads
+f09:15 to f15 for the twelve-hour view, under its own prefix and workflow
+(`far.py`, `forecast-far.yml`). The near tier's leads are unchanged.
 """
 import argparse, datetime, json, math, multiprocessing, os, sys, tempfile, urllib.request
 
@@ -46,6 +51,8 @@ from smoothing import shape  # noqa: E402
 from edges import edge_weight  # noqa: E402
 from peaks import band_tops, pixels_of, halo_bbox  # noqa: E402
 from naming import publication_stamp  # noqa: E402
+import far  # noqa: E402
+import grib_cache  # noqa: E402
 
 NOMADS = "https://nomads.ncep.noaa.gov/pub/data/nccf/com/hrrr/prod"
 MERCATOR_R = 20037508.342789244
@@ -263,10 +270,11 @@ def _lead_label(minutes):
 
 
 def _get(url, byte_range=None, timeout=90):
-    req = urllib.request.Request(url)
-    if byte_range:
-        req.add_header("Range", f"bytes={byte_range[0]}-{byte_range[1]}")
-    return urllib.request.urlopen(req, timeout=timeout).read()
+    """NOMADS's answer; read from the far job's local copy when `HRRR_CACHE_DIR` is set (`grib_cache`).
+
+    Unset, as in every near-tier job, it asks NOMADS each time, as it always did.
+    """
+    return grib_cache.get(url, byte_range, timeout, root=grib_cache.directory())
 
 
 def refc_byte_range(day, run, minutes):
@@ -290,20 +298,23 @@ def refc_byte_range(day, run, minutes):
     raise LookupError(f"no REFC '{want}' in {url}")
 
 
-def latest_complete_run(now=None):
+def latest_complete_run(now=None, last_minutes=None):
     """Newest run whose whole forecast window has been published.
 
     Checked against the LAST hour we need, not the first: a run that is still
     uploading would otherwise be chosen and then come up short, which would
-    silently shorten the outlook the app offers.
+    silently shorten the outlook the app offers. `last_minutes` is that hour
+    for a tier whose leads end elsewhere (the far tier's f15); by default the
+    near tier's last lead, as always.
     """
     now = now or datetime.datetime.now(datetime.timezone.utc)
+    last = last_minutes or max(FORECAST_MINUTES)
     for back in range(0, 10):
         t = now - datetime.timedelta(hours=back)
         day, run = t.strftime("%Y%m%d"), t.hour
         try:
             urllib.request.urlopen(
-                urllib.request.Request(_url(day, run, max(FORECAST_MINUTES), ".idx")),
+                urllib.request.Request(_url(day, run, last, ".idx")),
                 timeout=20).read(1)
             return day, run
         except Exception:
@@ -311,7 +322,7 @@ def latest_complete_run(now=None):
     raise SystemExit("no complete HRRR run published in the last 10 hours")
 
 
-def chosen_run(now=None):
+def chosen_run(now=None, last_minutes=None):
     """The run this workflow chose, else the newest complete one.
 
     The forecast gate (`gate.py`, radar build 7's item 11a) picks the run once
@@ -324,7 +335,12 @@ def chosen_run(now=None):
     chosen = os.environ.get("HRRR_RUN", "").strip()
     if len(chosen) == 10 and chosen.isdigit():
         return chosen[:8], int(chosen[8:10])
-    return latest_complete_run(now)
+    return latest_complete_run(now, last_minutes)
+
+
+def leads_for(name):
+    """The radar leads a tier draws, in minutes: "near" (this job's, unchanged) or "far" (`far.py`)."""
+    return list(far.RADAR_MINUTES) if name == "far" else list(FORECAST_MINUTES)
 
 
 def read_refc(day, run, minutes):
@@ -517,6 +533,9 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="render at most this many lead times")
     ap.add_argument("--regional", action="store_true",
                     help="render the regional tier alone, with its own manifest (radar build 7, item 11)")
+    ap.add_argument("--leads", choices=("near", "far"), default="near",
+                    help="the near tier's leads, f00:15 to f09 (default), or the far tier's, f09:15 to f15 "
+                         "(SeaWise D-447, far.py)")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
@@ -527,7 +546,8 @@ def main():
     global _PUB
     _PUB = publication_stamp(published_at)
 
-    day, run = chosen_run()
+    tier_leads = leads_for(args.leads)
+    day, run = chosen_run(last_minutes=max(tier_leads))
     run_at = datetime.datetime.strptime(f"{day}{run:02d}", "%Y%m%d%H").replace(
         tzinfo=datetime.timezone.utc)
     print(f"HRRR run {run_at.isoformat()}")
@@ -549,7 +569,7 @@ def main():
                         if not args.only or n == args.only]
         if not args.only or args.only == NATIONAL_ID:
             wanted_cells.append((NATIONAL_ID, NATIONAL_BBOX, NATIONAL_SIZE))
-    leads = FORECAST_MINUTES[:args.limit] if args.limit else FORECAST_MINUTES
+    leads = tier_leads[:args.limit] if args.limit else tier_leads
 
     frames, downloaded = [], 0
     for minutes in leads:
@@ -624,6 +644,10 @@ def main():
     if args.regional:
         manifest["tier"] = "regional"
         manifest["pxPerDegree"] = FORECAST_REGIONAL_PX_PER_DEGREE
+    if args.leads == "far":
+        # "far" for the close cells and national frame; the regional pictures keep "regional". The lead
+        # range is what the set is meant to hold; `frames` says what it holds (a skipped lead is absent).
+        far.mark(manifest, leads, tier=None if args.regional else far.TIER)
     with open(os.path.join(args.out, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=1)
     print(f"{len(leads)} lead times x {len(wanted_cells)} cells = {len(frames)} frames, "

@@ -35,7 +35,8 @@ Honesty rules carried over unchanged
 - A frame that could not be produced is ABSENT from the manifest, never
   substituted with a neighbouring time.
 - Each frame carries the time it was *observed*, not when it was fetched.
-- Below 5 dBZ is transparent, the same floor the forecast frames use.
+- Below 15 dBZ is transparent, the same floor the forecast frames use
+  (`render.RAMP`'s first stop).
 """
 import json
 import argparse, multiprocessing, datetime, gzip, io, json, math, os, re, sys, urllib.request

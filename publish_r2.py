@@ -85,6 +85,14 @@ rendered by a workflow of its own and published under `forecast-regional/`:
 bucket alone (its required pointer is its own `manifest.json`), and the main
 workflow's publishes pass `--ignore-prefix forecast-regional/` so they never
 delete it or count it as extra.
+
+The far tier (SeaWise D-447, `forecast-far.yml`) is published the same way under
+`forecast-far/`, its four layers (the close cells and national frame, `regional/`,
+`wind/`, `cloud/`) each a directory with a pointer and a keep rule, and the main
+publishes pass `--ignore-prefix forecast-far/` too. Without that line a main
+publish would see the far tier as layers its site lacks: since B-346 it holds
+them as R2 has them, but warns of them every tick, and before B-346 it would
+have deleted them; test_workflow pins the line on all three publishes.
 """
 import argparse
 import datetime
@@ -125,6 +133,13 @@ KEEP_RULES = {
     "cloud/": (135, True, True),
     "wind/": (135, True, True),
     "forecast-regional/": (135, True, False),  # its own workflow, under its own prefix
+    # The far tier (SeaWise D-447): its own workflow, forecast-far.yml, under its own prefix. Its runner starts
+    # with no carry, so these rules, judged here on R2's own listing, are what keep the set a phone may hold for
+    # 135 minutes from its replacement; the workflow's prune lines find nothing to remove.
+    "forecast-far/": (135, True, False),
+    "forecast-far/regional/": (135, True, False),
+    "forecast-far/wind/": (135, True, False),
+    "forecast-far/cloud/": (135, True, False),
 }
 
 # Deletes go this many at a time, as puts do (see the note at the top), and a

@@ -30,6 +30,7 @@ from cells import (CELL_ORIGINS, CELL_SPAN, MID_ORIGINS,        # noqa: E402
                    REGIONAL_KEY, REGIONAL_SPAN, REGIONAL_ORIGINS, REGIONAL_WIND_STEP_DEG,
                    is_regional)
 import render                                       # noqa: E402
+import far                                          # noqa: E402
 from edges import inside_mask                       # noqa: E402
 from naming import field_image, publication_stamp   # noqa: E402
 
@@ -38,6 +39,8 @@ from naming import field_image, publication_stamp   # noqa: E402
 # nobody scrubs frame by frame. The app already interpolates between hours for
 # the readings on the scrubber and does the same here.
 LEAD_MINUTES = list(range(0, 6 * 60 + 1, 60))
+# The far tier's hours, f07 to f15 (SeaWise D-447, D-448; `far.py`), with `--leads far`.
+FAR_LEAD_MINUTES = far.FIELD_MINUTES
 
 # About 3.5 miles. Finer than HRRR's own 3 km grid buys nothing, and coarser
 # makes the flow look like it is following a chessboard.
@@ -145,17 +148,20 @@ def sample(values, meta, west, south, east, north, step=None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="public/wind")
+    ap.add_argument("--leads", choices=("near", "far"), default="near",
+                    help="the near tier's hours, f00 to f06 (default), or the far tier's, f07 to f15 (far.py)")
     args = ap.parse_args()
+    leads = FAR_LEAD_MINUTES if args.leads == "far" else LEAD_MINUTES
 
     # One publication: its stamp ends every name written here and its time is
     # the manifest's `generatedAt`, as render.py does for the radar (B-282).
     published_at = datetime.datetime.now(datetime.timezone.utc)
     stamp = publication_stamp(published_at)
-    day, run = render.chosen_run()
+    day, run = render.chosen_run(last_minutes=max(leads) if args.leads == "far" else None)
     os.makedirs(args.out, exist_ok=True)
     frames, regional_frames, total_in, total_out = [], [], 0, 0
 
-    for minutes in LEAD_MINUTES:
+    for minutes in leads:
         try:
             u, meta, n1 = read_field(day, run, minutes, "UGRD", "10 m above ground")
             v, _, n2 = read_field(day, run, minutes, "VGRD", "10 m above ground")
@@ -231,6 +237,8 @@ def main():
         # box inside `frames` and would draw these at 12 to 20 degrees.
         REGIONAL_KEY: {"frames": regional_frames},
     }
+    if args.leads == "far":
+        far.mark(manifest, leads)
     with open(os.path.join(args.out, "manifest.json"), "w") as f:
         json.dump(manifest, f, separators=(",", ":"))
 

@@ -73,8 +73,9 @@ matter. Only the last step of the workflow changes; the renderer does not.
 - **The manifest carries the model run time**, so the app can show how old the
   forecast is. Six hours of outlook from a run that stopped updating four
   hours ago is not six hours of outlook.
-- **Below 5 dBZ is transparent.** Drizzle nobody can feel must not paint the
-  bay green.
+- **Below 15 dBZ is transparent** (`render.RAMP`'s first stop, on Jason's
+  ruling D-63; the measured, nowcast and forecast frames alike). Drizzle nobody
+  can feel must not paint the bay green.
 - **Bilinear sampling, and a soft outer edge.** This started as
   nearest-neighbour on the theory that smoothing invents gradients the model
   did not produce. That was wrong. Reflectivity is a continuous field sampled
@@ -218,3 +219,45 @@ R2_ENDPOINT=... R2_ACCESS_KEY_ID=... R2_SECRET_ACCESS_KEY=... \
 ```
 
 Its packages are pinned in `requirements-r2.txt`, installed only in its jobs.
+
+## The far tier — hours 9 to 15, for a twelve-hour view
+
+`forecast-far.yml` (SeaWise D-447, D-448; `far.py`) draws HRRR's leads f09:15
+to f15 every 15 minutes, the same 3 km, 15-minute pictures as the near tier,
+so the app can show twelve hours ahead: the close cells and national frame,
+the regional pictures, and wind and cloud hourly f07 to f15 (f07 to f09 also
+fill the last hours of today's six-hour view, which today say "No wind
+published for this hour"). f15 rather than f14 keeps twelve hours for every
+run up to the app's three-hour stale bound.
+
+- **Its own workflow and concurrency group**, never `radar.yml`'s: that group
+  holds the next timer start until every job of a run has ended, and its render
+  ticks already run past the 15-minute slot (B-413).
+- **Started by a check, not a guess.** f15 lands 7 to 12 minutes after f09, so
+  every tick `radar.yml`'s forecast job runs `far_gate.py`: has NOMADS the near
+  run's f15 (`wrfsubhf15` and `wrfsfcf15`), and does R2's far manifest need
+  drawing by `gate.decide`'s own test (a newer run, a short set, a changed
+  layout or colour rule)? Both yes: `gh workflow run forecast-far.yml -f run=…`.
+  The far workflow asks again at its start, so a second start draws nothing
+  twice. The far manifest is read from `radar.seawiseweather.com` past the
+  edge cache with a User-Agent of its own: Cloudflare refuses Python's default
+  one with a 403 ("error code: 1010").
+- **One download per lead.** Every product reads NOMADS through one local copy
+  of each answer (`grib_cache.py`, set by `HRRR_CACHE_DIR` in the far job
+  alone), so the regional pictures and the whole hours' wind and cloud read the
+  bytes the close cells fetched. The near tier's jobs never set it.
+- **Under `forecast-far/` on R2**, a manifest per layer: `manifest.json`
+  (`"tier": "far"`, `leadRange`, `runTime`), `regional/` (`"tier": "regional"`),
+  `wind/`, `cloud/`. The main workflow's three publishes pass
+  `--ignore-prefix forecast-far/`.
+- **No Actions cache.** Each run draws its whole set into a fresh folder;
+  `publish_r2.py` judges every delete on R2's own listing with `KEEP_RULES`,
+  which keeps a set 135 minutes from its replacement. No GitHub Pages.
+
+```bash
+HRRR_RUN=2026120413 HRRR_CACHE_DIR=/tmp/hrrr python render.py --leads far --out out/forecast-far
+HRRR_RUN=2026120413 HRRR_CACHE_DIR=/tmp/hrrr python render.py --leads far --regional --out out/forecast-far/regional
+HRRR_RUN=2026120413 HRRR_CACHE_DIR=/tmp/hrrr python wind.py --leads far --out out/forecast-far/wind
+HRRR_RUN=2026120413 HRRR_CACHE_DIR=/tmp/hrrr python cloud.py --leads far --out out/forecast-far/cloud
+python far_gate.py --run 2026120413                 # would the far tier be drawn now?
+```

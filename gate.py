@@ -61,6 +61,18 @@ def decide(published, want_cells, style, latest, expected_frames):
     return False, f"run {have} is current and whole"
 
 
+def cells_wanted(layout):
+    """The ids the code lays out for the forecast's close cells and national frame (both tiers, near and far)."""
+    return {n for n, _, _ in layout.FORECAST_CELL_ORIGINS} | {layout.NATIONAL_ID}
+
+
+def style_now(render):
+    """The manifest keys that describe the colour rule, with the values the code holds (both tiers)."""
+    return {"rampSteps": render.RAMP_STEPS, "quantiser": render.QUANTISER,
+            "palette": render.PALETTE, "smoothing": render.SMOOTH_CELLS,
+            "alpha": render.ALPHA}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--manifest", default="public/manifest.json")
@@ -73,10 +85,8 @@ def main():
     import render
 
     published = json.load(open(args.manifest)) if os.path.exists(args.manifest) else None
-    want = {n for n, _, _ in layout.FORECAST_CELL_ORIGINS} | {layout.NATIONAL_ID}
-    style = {"rampSteps": render.RAMP_STEPS, "quantiser": render.QUANTISER,
-             "palette": render.PALETTE, "smoothing": render.SMOOTH_CELLS,
-             "alpha": render.ALPHA}
+    want = cells_wanted(layout)
+    style = style_now(render)
     try:
         day, run = render.latest_complete_run()
         latest = latest_key(day, run)

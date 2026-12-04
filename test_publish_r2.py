@@ -677,5 +677,118 @@ class DeletesUnderTheRateLimit(unittest.TestCase):
         self.assertTrue(any("1 extra" in l for l in lines), lines)
 
 
+class FarTierTests(unittest.TestCase):
+    """The far tier under forecast-far/ (SeaWise D-447, plan section 3.5): each run draws its whole set into a
+    fresh folder, with no carry, and R2's own listing judged by the keep rule keeps what phones may hold."""
+
+    LAYERS = {"": "gulf-east-refc-0555", "regional/": "region-098-21-refc-0555",
+              "wind/": "national-wind-0420", "cloud/": "national-cloud-0420"}
+    T0 = datetime.datetime(2026, 12, 4, 13, 0, tzinfo=datetime.timezone.utc)
+
+    def stamp(self, k):
+        return (self.T0 + datetime.timedelta(hours=k)).strftime("%Y%m%dT%H%MZ")
+
+    def far_site(self, k, layers=None):
+        """The far job's fresh folder for the run drawn at hour k: one picture and a manifest per layer."""
+        files = {}
+        when = (self.T0 + datetime.timedelta(hours=k)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for layer, stem in self.LAYERS.items():
+            if layers is not None and layer not in layers:
+                continue
+            image = f"{stem}-{self.stamp(k)}.png"
+            files[layer + image] = f"{layer}{k}".encode()
+            files[layer + "manifest.json"] = manifest(when, [image], tier="far")
+        return files
+
+    def in_bucket(self, bucket, k):
+        """Whether R2 holds hour k's picture, layer by layer."""
+        return {layer: f"forecast-far/{layer}{stem}-{self.stamp(k)}.png" in bucket.objects
+                for layer, stem in self.LAYERS.items()}
+
+    def publish(self, bucket, files, minutes_after, log=quiet):
+        now = self.T0 + datetime.timedelta(minutes=minutes_after)
+        return p.publish(bucket, "b", site(files), log=log, prefix="forecast-far/", now=now)
+
+    def test_with_no_carry_r2_keeps_each_set_135_minutes_from_its_replacement(self):
+        bucket = FakeBucket(BASE)
+        for k in range(6):
+            # Drawn at hour k from a fresh folder, published ten minutes later.
+            self.assertEqual(self.publish(bucket, self.far_site(k), 60 * k + 10), 0, k)
+            for older in range(k + 1):
+                # Set `older` was replaced at hour older + 1; it stays while that is under 135 minutes ago.
+                replaced = (60 * k + 10) - 60 * (older + 1) if older < k else None
+                kept = replaced is None or replaced < 135
+                self.assertEqual(self.in_bucket(bucket, older), {layer: kept for layer in self.LAYERS},
+                                 f"publish {k}: set {older} replaced {replaced} minutes ago")
+        for key in BASE:
+            self.assertIn(key, bucket.objects, "nothing outside the prefix is touched")
+
+    def test_every_manifest_a_phone_held_in_the_last_hour_names_pictures_r2_still_has(self):
+        bucket = FakeBucket(BASE)
+        held = []                                # (when it stopped being live, the keys its manifests named)
+        for k in range(5):
+            files = self.far_site(k)
+            now = 60 * k + 10
+            self.assertEqual(self.publish(bucket, files, now), 0)
+            for stopped, keys in held:
+                if now - stopped <= 60:
+                    self.assertTrue(all(key in bucket.objects for key in keys), (k, stopped))
+            held.append((now, {"forecast-far/" + key for key in files if not key.endswith("manifest.json")}))
+
+    def test_a_layer_that_failed_this_run_is_left_as_r2_has_it(self):
+        bucket = FakeBucket(BASE)
+        self.assertEqual(self.publish(bucket, self.far_site(0), 10), 0)
+        before = {k: v for k, v in bucket.objects.items() if k.startswith("forecast-far/wind/")}
+        lines = []
+        # The wind step failed: the next run's folder has no wind manifest.
+        self.assertEqual(self.publish(bucket, self.far_site(1, layers=("", "regional/", "cloud/")), 70,
+                                      log=lines.append), 0)
+        self.assertEqual({k: v for k, v in bucket.objects.items() if k.startswith("forecast-far/wind/")}, before)
+        self.assertTrue(self.in_bucket(bucket, 1)[""] and self.in_bucket(bucket, 1)["cloud/"])
+        self.assertTrue(any("forecast-far/wind/manifest.json" in l and "B-346" in l for l in lines), lines)
+
+    def test_without_its_manifest_the_far_tier_is_not_published_at_all(self):
+        bucket = FakeBucket(BASE)
+        files = {k: v for k, v in self.far_site(0).items() if k != "manifest.json"}
+        self.assertEqual(self.publish(bucket, files, 10), 1)
+        self.assertFalse(any(k.startswith("forecast-far/") for k in bucket.objects))
+
+    def test_the_main_publish_with_its_ignore_never_touches_or_warns_of_the_far_tier(self):
+        bucket = FakeBucket(BASE)
+        self.assertEqual(self.publish(bucket, self.far_site(0), 10), 0)
+        far_before = {k: v for k, v in bucket.objects.items() if k.startswith("forecast-far/")}
+        lines = []
+        self.assertEqual(p.publish(bucket, "b", site(BASE), log=lines.append,
+                                   ignore=("forecast-regional/", "forecast-far/")), 0)
+        self.assertEqual({k: v for k, v in bucket.objects.items() if k.startswith("forecast-far/")}, far_before)
+        self.assertFalse(any("forecast-far" in l for l in lines), lines)
+
+    def test_without_the_ignore_the_main_publish_would_hold_the_far_tier_and_warn_every_tick(self):
+        # Why radar.yml's three publishes carry --ignore-prefix forecast-far/ (test_workflow pins them). Since
+        # B-346 a layer the site lacks is held, so nothing is deleted; but every main publish would warn of the
+        # four far layers as a site regrowing from nothing, which is not what is happening.
+        bucket = FakeBucket(BASE)
+        self.assertEqual(self.publish(bucket, self.far_site(0), 10), 0)
+        far_before = {k: v for k, v in bucket.objects.items() if k.startswith("forecast-far/")}
+        lines = []
+        p.publish(bucket, "b", site(BASE), log=lines.append, ignore=("forecast-regional/",))
+        self.assertEqual({k: v for k, v in bucket.objects.items() if k.startswith("forecast-far/")}, far_before)
+        warned = [l for l in lines if "forecast-far/" in l and "B-346" in l]
+        self.assertEqual(len(warned), 4, lines)
+
+    def test_the_far_tier_never_goes_back_in_time_either(self):
+        bucket = FakeBucket(BASE)
+        self.assertEqual(self.publish(bucket, self.far_site(1), 70), 0)
+        newer = {k: v for k, v in bucket.objects.items() if k.startswith("forecast-far/")}
+        # A start that drew the hour before, publishing late, leaves the newer set as it is.
+        self.publish(bucket, self.far_site(0), 75)
+        for key, body in newer.items():
+            self.assertEqual(bucket.objects[key], body, key)
+
+    def test_the_keep_rules_name_all_four_far_layers(self):
+        for layer in ("forecast-far/", "forecast-far/regional/", "forecast-far/wind/", "forecast-far/cloud/"):
+            self.assertEqual(p.KEEP_RULES[layer], (135, True, False), layer)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -24,9 +24,12 @@ from cells import (NATIONAL_BBOX, NATIONAL_ID, NATIONAL_SIZE,  # noqa: E402
                    CLOUD_REGIONAL_SIZE, REGIONAL_KEY, is_regional, regional_cells)
 import render                                        # noqa: E402
 import wind                                          # noqa: E402
+import far                                           # noqa: E402
 from naming import field_image, publication_stamp    # noqa: E402
 
 LEAD_MINUTES = list(range(0, 6 * 60 + 1, 60))
+# The far tier's hours, f07 to f15 (SeaWise D-447, D-448; `far.py`), with `--leads far`.
+FAR_LEAD_MINUTES = far.FIELD_MINUTES
 FIELD, LEVEL = "TCDC", "entire atmosphere"
 
 # The ceiling. Full overcast is common and a layer that blanks the map on a
@@ -72,17 +75,20 @@ def colourise(cover):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="public/cloud")
+    ap.add_argument("--leads", choices=("near", "far"), default="near",
+                    help="the near tier's hours, f00 to f06 (default), or the far tier's, f07 to f15 (far.py)")
     args = ap.parse_args()
+    leads = FAR_LEAD_MINUTES if args.leads == "far" else LEAD_MINUTES
 
     # One publication: its stamp ends every name written here and its time is
     # the manifest's `generatedAt`, as render.py does for the radar (B-282).
     published_at = datetime.datetime.now(datetime.timezone.utc)
     stamp = publication_stamp(published_at)
-    day, run = render.chosen_run()
+    day, run = render.chosen_run(last_minutes=max(leads) if args.leads == "far" else None)
     os.makedirs(args.out, exist_ok=True)
     frames, regional_frames, total_in, total_out = [], [], 0, 0
 
-    for minutes in LEAD_MINUTES:
+    for minutes in leads:
         try:
             values, meta, n = wind.read_field(day, run, minutes, FIELD, LEVEL)
         except Exception as e:
@@ -137,6 +143,8 @@ def main():
         # under their own key instead.
         REGIONAL_KEY: {"frames": regional_frames},
     }
+    if args.leads == "far":
+        far.mark(manifest, leads)
     with open(os.path.join(args.out, "manifest.json"), "w") as f:
         json.dump(manifest, f, separators=(",", ":"))
 

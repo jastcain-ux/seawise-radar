@@ -63,6 +63,24 @@ class GateTests(unittest.TestCase):
         # render.py then fails on its own and leaves no manifest, as today.
         self.assertTrue(decide(None, CELLS, STYLE, None, EXPECTED)[0])
 
+    def test_both_tiers_read_one_colour_rule_and_one_layout(self):
+        # gate.main and far_gate.main take the style and the cells from these, so a restyle that redraws the near
+        # tier redraws the far tier too (SeaWise D-447).
+        import types
+        import gate
+        render = types.SimpleNamespace(RAMP_STEPS=96, QUANTISER="rgba", PALETTE="p", SMOOTH_CELLS=0.7, ALPHA=255)
+        self.assertEqual(gate.style_now(render), {"rampSteps": 96, "quantiser": "rgba", "palette": "p",
+                                                  "smoothing": 0.7, "alpha": 255})
+        layout = types.SimpleNamespace(FORECAST_CELL_ORIGINS=[("a", 0, 0), ("b", 1, 1)], NATIONAL_ID="national")
+        self.assertEqual(gate.cells_wanted(layout), {"a", "b", "national"})
+        import os
+        here = os.path.dirname(os.path.abspath(__file__))
+        for name in ("gate.py", "far_gate.py"):
+            with open(os.path.join(here, name)) as f:
+                text = f.read()
+            self.assertIn("cells_wanted(layout)", text, name)
+            self.assertIn("style_now(render)", text, name)
+
     def test_a_published_run_newer_than_nomads_answer_skips(self):
         # NOMADS listing an older run than the one live (a directory gone
         # missing) must not roll the picture back.

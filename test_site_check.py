@@ -85,8 +85,9 @@ class SiteCheckTests(unittest.TestCase):
         for key in s.LAYERS:
             self.assertTrue(publish_r2.is_pointer(key), key)
             self.assertEqual(publish_r2.pointer_of(publish_r2.directory_of(key)), key)
+        # The regional and far tiers are R2's alone, each under its own prefix and workflow: never in a Pages site.
         self.assertEqual({publish_r2.directory_of(k) for k in s.LAYERS} - {"lightning/"},
-                         set(publish_r2.KEEP_RULES) - {"forecast-regional/"},
+                         {d for d in publish_r2.KEEP_RULES if not d.startswith(("forecast-regional/", "forecast-far/"))},
                          "a layer with a keep rule and no place here, or the other way round")
 
     def test_it_needs_only_the_standard_library(self):

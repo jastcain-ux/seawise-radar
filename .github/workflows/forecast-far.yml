@@ -1,0 +1,138 @@
+# The far forecast tier (SeaWise D-447, D-448; the 12-hour radar plan, the app repo's
+# docs/plans/2026-12-04-radar-12-hour.md, section 3): HRRR's leads f09:15 to f15 every
+# 15 minutes for the twelve-hour view, as the close cells and national frame, the
+# regional pictures, and wind and cloud hourly f07 to f15, under forecast-far/ in R2,
+# a manifest per layer (far.py).
+#
+# A workflow of its own, with a concurrency group of its own, as the regional tier
+# is: radar.yml's group holds the next timer start until every job of a run has
+# ended, and its render ticks already run past the 15-minute slot (B-413), so about
+# ten more minutes an hour there would hold the measured radar back further. Here the
+# far hours never delay it.
+#
+# Started by radar.yml's forecast job (far_gate.py) with the near tier's run, once
+# NOMADS has that run's f15 and R2's far manifest needs drawing. This workflow asks
+# the same two questions again at its start and stops when the set is current, so a
+# second start for the same run draws nothing twice.
+#
+# One download per lead: every product reads NOMADS through one local copy of each
+# answer (grib_cache.py, HRRR_CACHE_DIR), so the regional pictures, and on the whole
+# hours the wind and cloud, read the bytes the close cells fetched.
+#
+# No Actions cache: each run draws its whole set into a fresh folder, and
+# publish_r2.py judges every delete on R2's own listing with the keep rule
+# (KEEP_RULES, B-331), which keeps the set a phone may hold until 135 minutes after
+# its replacement. The prune lines stay, so test_workflow pins them to KEEP_RULES; in
+# a fresh folder they find nothing to remove.
+#
+# No GitHub Pages: no build that reads Pages reads the far tier (D-199). The
+# installed builds read nothing under forecast-far/; the twelve-hour view is the next
+# app builds'.
+name: SeaWise radar, far forecast tier
+
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: "The near tier's HRRR run as YYYYMMDDHH; blank for the run R2's near manifest holds"
+        required: false
+        default: ""
+
+concurrency:
+  group: seawise-radar-forecast-far
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  far:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      # No token is needed past this step: nothing here pushes or dispatches.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-r2.txt
+
+      - name: Install
+        run: pip install -r requirements.txt -r requirements-r2.txt
+
+      - name: Unit tests for the renderer maths, the gates and the publisher
+        run: python -m unittest test_cells test_render test_gate test_far test_far_gate test_prune test_publish_r2
+
+      # radar.yml's two questions (far_gate.py), asked again: a start queued behind
+      # another for the same run finds the set current and draws nothing. The run
+      # comes in through the environment, never pasted into the command. "draw" is
+      # the gate's alone: a check that broke writes nothing, and nothing below runs.
+      - name: Ask again whether the far tier needs drawing
+        id: check
+        env:
+          RUN: ${{ inputs.run }}
+        run: python far_gate.py --run "$RUN" --near-url https://radar.seawiseweather.com/manifest.json
+
+      # The set the far gate counts: without it the tier is not published at all
+      # (publish_r2.py refuses a prefix without its own manifest.json).
+      - name: Render the far radar, close cells and national frame
+        if: steps.check.outputs.draw == 'true'
+        env:
+          HRRR_RUN: ${{ steps.check.outputs.run }}
+          HRRR_CACHE_DIR: ${{ runner.temp }}/hrrr
+        run: python render.py --leads far --out site/forecast-far
+
+      # A layer, like wind and cloud: a failure here leaves R2's previous regional
+      # set as it is (publish_r2.py holds a layer the site lacks, B-346), each manifest
+      # naming its own run.
+      - name: Render the far radar's regional pictures from the same downloads
+        if: steps.check.outputs.draw == 'true'
+        continue-on-error: true
+        env:
+          HRRR_RUN: ${{ steps.check.outputs.run }}
+          HRRR_CACHE_DIR: ${{ runner.temp }}/hrrr
+        run: python render.py --leads far --regional --out site/forecast-far/regional
+
+      # Hours 7 to 15: the twelve-hour view's, and the last hours of today's
+      # six-hour view (Jason's Q4, D-448).
+      - name: Render far wind, hours 7 to 15
+        if: steps.check.outputs.draw == 'true'
+        continue-on-error: true
+        env:
+          HRRR_RUN: ${{ steps.check.outputs.run }}
+          HRRR_CACHE_DIR: ${{ runner.temp }}/hrrr
+        run: python wind.py --leads far --out site/forecast-far/wind
+
+      - name: Render far cloud, hours 7 to 15
+        if: steps.check.outputs.draw == 'true'
+        continue-on-error: true
+        env:
+          HRRR_RUN: ${{ steps.check.outputs.run }}
+          HRRR_CACHE_DIR: ${{ runner.temp }}/hrrr
+        run: python cloud.py --leads far --out site/forecast-far/cloud
+
+      # 135 from replacement, as the near tier's forecast prunes (B-293). In this
+      # fresh folder there is nothing older to remove; R2's own listing is judged by
+      # the same rule when publish_r2.py deletes (KEEP_RULES).
+      - name: Prune pictures the timeline can no longer reach, an hour after they are replaced
+        if: steps.check.outputs.draw == 'true'
+        run: |
+          python prune.py --dir site/forecast-far --keep-newer-than 135 --from-replacement
+          python prune.py --dir site/forecast-far/regional --keep-newer-than 135 --from-replacement
+          python prune.py --dir site/forecast-far/wind --keep-newer-than 135 --from-replacement
+          python prune.py --dir site/forecast-far/cloud --keep-newer-than 135 --from-replacement
+
+      - name: Publish the far tier to R2 under its own prefix
+        if: steps.check.outputs.draw == 'true'
+        # The write keys reach this step alone, not checkout, pip, the tests or the renders.
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: python publish_r2.py --dir site/forecast-far --prefix forecast-far/
