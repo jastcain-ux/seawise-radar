@@ -127,6 +127,7 @@ class NowcastJobTests(unittest.TestCase):
             lines = [l.strip() for l in self.jobs[name]["text"].split("\n") if "publish_r2.py" in l and "run:" in l]
             self.assertEqual(lines, ["run: python publish_r2.py --dir site --ignore-prefix forecast-regional/ "
                                      "--ignore-prefix forecast-far/"], name)
+            self.assertNotIn("--deadline", self.jobs[name]["text"], "the main publishes keep the 120-second deadline")
 
     def test_every_job_runs_on_the_pinned_image(self):
         for path in ("radar.yml", "forecast-regional.yml", "forecast-far.yml"):
@@ -474,8 +475,8 @@ class FarWorkflowTests(unittest.TestCase):
         self.assertEqual(check["id"], "check")
         self.assertIsNone(check["if"])
         self.assertNotIn("continue-on-error", check["text"], "a broken check is red, and draws nothing")
-        self.assertIn('run: python far_gate.py --run "$RUN" --near-url https://radar.seawiseweather.com/manifest.json',
-                      check["text"])
+        self.assertIn('run: python far_gate.py --run="$RUN"', check["text"],
+                      "one argument, even for a value starting with --; blank: R2's near run (far_gate's default)")
         self.assertIn("RUN: ${{ inputs.run }}", check["text"])
         after = self.names[self.names.index("Ask again whether the far tier needs drawing") + 1:]
         self.assertEqual(after, list(self.RENDERS) + [
@@ -511,7 +512,8 @@ class FarWorkflowTests(unittest.TestCase):
 
     def test_it_publishes_under_its_prefix_and_only_that_step_holds_the_keys(self):
         publish = self.step("Publish the far tier to R2 under its own prefix")
-        self.assertIn("run: python publish_r2.py --dir site/forecast-far --prefix forecast-far/", publish["text"])
+        self.assertIn("run: python publish_r2.py --dir site/forecast-far --prefix forecast-far/ --deadline 600\n",
+                      publish["text"] + "\n", "nothing waits on this group; each run puts its whole set (reader S3)")
         self.assertEqual(self.text.count("secrets."), 3)
         for key in ("R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
             self.assertIn(f"{key}: ${{{{ secrets.{key} }}}}", publish["text"])

@@ -10,7 +10,10 @@ these jobs take, the next run's Pages deploys wait that long, and a measured
 frame past 30 minutes is one the app throws away. So every call has a short
 timeout and one retry, the whole publish has a deadline (DEADLINE_S), and the
 jobs a timeout of their own. A slow or down R2 costs a run about a minute or
-two, never the radar on Pages.
+two, never the radar on Pages. (The far tier's workflow, `forecast-far.yml`,
+has a concurrency group of its own that nothing waits on, and each of its runs
+puts its whole set under new names, so a short deadline there could only stop
+it ever landing on a slow R2: it passes `--deadline 600`, SeaWise D-449.)
 
 The order is the point (the R2 plan's BLOCKER). A manifest names the frames the
 app will ask for, and Cloudflare holds a 404 at the edge for minutes, so a
@@ -93,6 +96,13 @@ publishes pass `--ignore-prefix forecast-far/` too. Without that line a main
 publish would see the far tier as layers its site lacks: since B-346 it holds
 them as R2 has them, but warns of them every tick, and before B-346 it would
 have deleted them; test_workflow pins the line on all three publishes.
+
+**An ignored folder is never listed** (the far tier's reader, S2). The main
+publishes list the bucket twice; listing every key and dropping the ignored
+ones afterwards would fetch the regional tier's and the far tier's thousands of
+keys each time, a few seconds more before the measured frames go up. So with
+no prefix and an ignore list, the bucket's top level is listed first (its own
+keys and its folders) and then only the folders not ignored.
 """
 import argparse
 import datetime
@@ -228,7 +238,28 @@ def local_files(root):
 
 def remote_files(client, bucket, prefix="", ignore=()):
     """Every object in the bucket (under `prefix`, if given) as key -> ETag without its quotes,
-    leaving out keys under any of `ignore`."""
+    leaving out keys under any of `ignore`.
+
+    With no prefix and an ignore list, the top level is listed first and a folder under an ignored prefix is
+    never listed at all: the same answer, without fetching another workflow's keys (see the note at the top).
+    """
+    if prefix or not ignore:
+        return listed(client, bucket, prefix, ignore)
+    out, folders = {}, []
+    for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Delimiter="/"):
+        for obj in page.get("Contents", []):
+            if not any(obj["Key"].startswith(p) for p in ignore):
+                out[obj["Key"]] = obj["ETag"].strip('"')
+        folders += [p["Prefix"] for p in page.get("CommonPrefixes", [])]
+    for folder in folders:
+        if any(folder.startswith(p) for p in ignore):
+            continue
+        out.update(listed(client, bucket, folder, ignore))
+    return out
+
+
+def listed(client, bucket, prefix="", ignore=()):
+    """Every object under `prefix` (the whole bucket when blank) as key -> ETag, leaving out keys under `ignore`."""
     out = {}
     kwargs = {"Bucket": bucket}
     if prefix:
@@ -404,7 +435,7 @@ def run_all(action, client, bucket, root, keys, workers, deadline, what, prefix=
     if not keys:
         return
     if time.monotonic() > deadline:
-        raise TimeoutError(f"past the {DEADLINE_S} s deadline before {what}; the next run carries on")
+        raise TimeoutError(f"past the publish's deadline before {what}; the next run carries on")
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(action, client, bucket, root, k, prefix): k for k in keys}
         try:
@@ -413,7 +444,7 @@ def run_all(action, client, bucket, root, keys, workers, deadline, what, prefix=
                 if err is not None:
                     raise RuntimeError(f"{what} {futures[fut]} failed: {err}") from err
                 if time.monotonic() > deadline:
-                    raise TimeoutError(f"past the {DEADLINE_S} s deadline while {what}; the next run carries on")
+                    raise TimeoutError(f"past the publish's deadline while {what}; the next run carries on")
         except BaseException:
             for other in futures:
                 other.cancel()
@@ -509,25 +540,32 @@ def client_from_env(settings):
     )
 
 
-def main():
+def arguments(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", required=True)
     ap.add_argument("--bucket", default=os.environ.get("R2_BUCKET", "seawise-radar"))
     ap.add_argument("--workers", type=int, default=16)
+    ap.add_argument("--deadline", type=float, default=DEADLINE_S, metavar="SECONDS",
+                    help=f"stop before the next stage past this many seconds (default {DEADLINE_S}, the main "
+                         "workflow's; the far tier, which nothing waits on, passes 600)")
     ap.add_argument("--prefix", default="", help="publish under this key prefix and touch only it (ends in /)")
     ap.add_argument("--ignore-prefix", action="append", default=[], metavar="PREFIX",
                     help="leave keys under this prefix alone (another workflow's); may repeat")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     if args.prefix and not args.prefix.endswith("/"):
         args.prefix += "/"
+    return args
 
+
+def main(argv=None):
+    args = arguments(argv)
     settings = settings_from_env(os.environ)
     absent = [n for n in SECRETS if not settings[n]]
     if absent:
         print(f"::warning::R2 not configured ({', '.join(absent)} unset); nothing published to R2")
         return 0
     try:
-        return publish(client_from_env(settings), args.bucket, args.dir, args.workers,
+        return publish(client_from_env(settings), args.bucket, args.dir, args.workers, deadline_s=args.deadline,
                        prefix=args.prefix, ignore=tuple(args.ignore_prefix))
     except Exception as err:  # one line in the run's summary, then a failed step
         print(f"::error::R2 publish stopped: {err}")

@@ -274,8 +274,8 @@ jobs:
     if: ${{ !cancelled() && needs.measured.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
-    # actions: write for one step, the dispatch of the regional tier's workflow
-    # (and read, for the carry check's look at the cache list).
+    # actions: write for two steps, the dispatches of the regional and far tiers'
+    # workflows (and read, for the carry check's look at the cache list).
     permissions:
       contents: read
       actions: write
@@ -286,7 +286,7 @@ jobs:
       # "false" when this run's full site lacks a layer (B-346): deploy-full then leaves Pages its last whole site.
       whole: ${{ steps.whole.outputs.whole }}
     steps:
-      # The write token is for the dispatch step and the carry checks (B-331) alone, which read GH_TOKEN; kept out
+      # The write token is for the two dispatch steps and the carry checks (B-331) alone, which read GH_TOKEN; kept out
       # of `.git/config`, so the renderer and its pinned packages never run with it readable (build 7's renderer
       # reader, N-6.1). The carry checks run Python with -I -S, so no installed package's .pth file runs there.
       - uses: actions/checkout@v4
@@ -376,12 +376,13 @@ jobs:
       # timer start until every job of a run has ended, and its render ticks
       # already run past the 15-minute slot (B-413). Its last files (f15) land 7 to
       # 12 minutes after f09, this job's last lead, so it is started by a check on
-      # every tick, not with this job's render: has NOMADS the near run's f15, and
-      # does R2's far manifest need drawing by gate.decide's own test (far_gate.py)?
-      # forecast-far.yml asks again at its start. The check holds no token; the
-      # dispatch step holds it and runs no Python. Both are bounded and
-      # continue-on-error, so a failed or slow check starts nothing and holds this
-      # job back by two minutes at most.
+      # every tick, not with this job's render: does R2's far manifest need drawing
+      # by gate.decide's own test, and (asked only then) has NOMADS the near run's
+      # f15 (far_gate.py)? forecast-far.yml asks again at its start. The check
+      # holds no token; the dispatch step holds it and runs no Python. Each is
+      # bounded at two minutes and continue-on-error, so a failed or slow check
+      # starts nothing and holds this job back by four minutes at most (seconds
+      # on a normal tick).
       - name: Ask whether the far tier needs drawing
         id: far
         continue-on-error: true

@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 import publish_r2 as p
 
@@ -38,6 +39,8 @@ class FakeBucket:
         self.in_flight = 0
         self.most_in_flight = 0
         self.delete_tries = {}
+        self.listings = []                  # (Prefix, Delimiter) of every listing asked
+        self.listed = []                    # every key a listing returned
 
     def get_object(self, Bucket, Key):
         if self.fail_get:
@@ -50,11 +53,22 @@ class FakeBucket:
         bucket = self
 
         class Pager:
-            def paginate(self, Bucket, Prefix=""):
+            def paginate(self, Bucket, Prefix="", Delimiter=None):
                 keys = sorted(k for k in bucket.objects if k.startswith(Prefix))
-                for i in range(0, len(keys), 2):  # small pages, so paging is exercised
+                bucket.listings.append((Prefix, Delimiter))
+                folders = []
+                if Delimiter:
+                    # S3's rule: a key with the delimiter past the prefix is rolled up into its folder.
+                    folders = sorted({Prefix + k[len(Prefix):].split(Delimiter)[0] + Delimiter
+                                      for k in keys if Delimiter in k[len(Prefix):]})
+                    keys = [k for k in keys if Delimiter not in k[len(Prefix):]]
+                bucket.listed.extend(keys)
+                items = [("key", k) for k in keys] + [("folder", f) for f in folders]
+                for i in range(0, max(len(items), 1), 2):  # small pages, so paging is exercised
+                    page = items[i:i + 2]
                     yield {"Contents": [{"Key": k, "ETag": '"%s"' % hashlib.md5(bucket.objects[k]).hexdigest()}
-                                        for k in keys[i:i + 2]]}
+                                        for kind, k in page if kind == "key"],
+                           "CommonPrefixes": [{"Prefix": f} for kind, f in page if kind == "folder"]}
         return Pager()
 
     def put_object(self, Bucket, Key, Body, ContentType, CacheControl):
@@ -234,6 +248,29 @@ class PublishSafety(unittest.TestCase):
             for n, v in saved.items():
                 if v is not None:
                     os.environ[n] = v
+
+
+class DeadlineOptionTests(unittest.TestCase):
+    """The far publish's own deadline (the far tier's reader, S3); the main publishes keep DEADLINE_S."""
+
+    def test_the_default_is_the_main_workflows_and_the_far_tier_may_ask_longer(self):
+        self.assertEqual(p.arguments(["--dir", "x"]).deadline, p.DEADLINE_S)
+        self.assertEqual(p.DEADLINE_S, 120)
+        self.assertEqual(p.arguments(["--dir", "x", "--deadline", "600"]).deadline, 600.0)
+
+    def test_main_hands_the_deadline_to_the_publish(self):
+        seen = {}
+
+        def publish(client, bucket, root, workers=16, **kw):
+            seen.update(kw)
+            return 0
+        env = {"R2_ENDPOINT": "https://example.invalid", "R2_ACCESS_KEY_ID": "test", "R2_SECRET_ACCESS_KEY": "test"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(p, "publish", publish), \
+                mock.patch.object(p, "client_from_env", lambda settings: FakeBucket()):
+            self.assertEqual(p.main(["--dir", site(BASE), "--prefix", "forecast-far", "--deadline", "600"]), 0)
+            self.assertEqual((seen["deadline_s"], seen["prefix"]), (600.0, "forecast-far/"))
+            self.assertEqual(p.main(["--dir", site(BASE)]), 0)
+            self.assertEqual(seen["deadline_s"], 120)
 
 
 class Secrets(unittest.TestCase):
@@ -776,14 +813,42 @@ class FarTierTests(unittest.TestCase):
         warned = [l for l in lines if "forecast-far/" in l and "B-346" in l]
         self.assertEqual(len(warned), 4, lines)
 
-    def test_the_far_tier_never_goes_back_in_time_either(self):
+    def test_an_older_publication_never_replaces_a_newer_far_set(self):
+        # Publication time only, as for every layer (B-331). That a far run is never replaced by an older RUN is the
+        # far gate's opening check (far_gate.decide_far, "never rolled back"), not this publisher's (the reader, N5).
         bucket = FakeBucket(BASE)
         self.assertEqual(self.publish(bucket, self.far_site(1), 70), 0)
         newer = {k: v for k, v in bucket.objects.items() if k.startswith("forecast-far/")}
-        # A start that drew the hour before, publishing late, leaves the newer set as it is.
+        # A set stamped the hour before, publishing late, leaves the newer set as it is.
         self.publish(bucket, self.far_site(0), 75)
         for key, body in newer.items():
             self.assertEqual(bucket.objects[key], body, key)
+
+    def test_the_main_publish_never_lists_the_regional_or_far_keys(self):
+        # The far tier's reader, S2: every far key in each main listing would add pages before the measured frames go up.
+        bucket = FakeBucket(BASE)
+        self.assertEqual(self.publish(bucket, self.far_site(0), 10), 0)
+        bucket.objects["forecast-regional/manifest.json"] = b'{"frames":[]}'
+        bucket.listed.clear()
+        bucket.listings.clear()
+        self.assertEqual(p.publish(bucket, "b", site(BASE), log=quiet, ignore=("forecast-regional/", "forecast-far/")), 0)
+        self.assertTrue(bucket.listed, "it listed")
+        self.assertFalse([k for k in bucket.listed if k.startswith(("forecast-far/", "forecast-regional/"))])
+        self.assertIn(("", "/"), bucket.listings)
+        self.assertFalse([pre for pre, _ in bucket.listings if pre.startswith(("forecast-far", "forecast-regional"))])
+
+    def test_listing_by_folder_answers_as_listing_everything(self):
+        objects = dict(BASE)
+        objects.update(self.far_site(0))
+        objects.update({"forecast-far/" + k: v for k, v in self.far_site(1).items()})
+        objects.update({"forecast-regional/manifest.json": b"{}", "forecast-regional/r-refc-0015-x.png": b"r",
+                        "forecasting.png": b"a root key that only looks like a prefix", "a/b/c/deep.json": b"{}",
+                        "wind/manifest.json": b"{}", "wind/x-wind-0060-20261204T1300Z.png": b"w"})
+        bucket = FakeBucket(objects)
+        for ignore in ((), ("forecast-regional/",), ("forecast-regional/", "forecast-far/"),
+                       ("forecast-far/wind/",), ("forecast",), ("a/b/",)):
+            self.assertEqual(p.remote_files(bucket, "b", "", ignore), p.listed(bucket, "b", "", ignore), ignore)
+        self.assertEqual(p.remote_files(bucket, "b", "forecast-far/", ()), p.listed(bucket, "b", "forecast-far/", ()))
 
     def test_the_keep_rules_name_all_four_far_layers(self):
         for layer in ("forecast-far/", "forecast-far/regional/", "forecast-far/wind/", "forecast-far/cloud/"):

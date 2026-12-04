@@ -1,7 +1,8 @@
 # Forecast radar frames
 
 Renders NOAA HRRR composite reflectivity into PNG frames the app draws over
-the map for the next six hours.
+the map for the next six hours, and with the far tier (the last section) for
+twelve.
 
 ## Why the app needs this at all
 
@@ -234,10 +235,12 @@ run up to the app's three-hour stale bound.
   holds the next timer start until every job of a run has ended, and its render
   ticks already run past the 15-minute slot (B-413).
 - **Started by a check, not a guess.** f15 lands 7 to 12 minutes after f09, so
-  every tick `radar.yml`'s forecast job runs `far_gate.py`: has NOMADS the near
-  run's f15 (`wrfsubhf15` and `wrfsfcf15`), and does R2's far manifest need
-  drawing by `gate.decide`'s own test (a newer run, a short set, a changed
-  layout or colour rule)? Both yes: `gh workflow run forecast-far.yml -f run=…`.
+  every tick `radar.yml`'s forecast job runs `far_gate.py`: does R2's far
+  manifest need drawing by `gate.decide`'s own test (a newer run, a short set, a
+  changed layout or colour rule), and, asked only then, has NOMADS the near
+  run's f15 (`wrfsubhf15` and `wrfsfcf15`)? Both yes:
+  `gh workflow run forecast-far.yml -f run=…`. A manifest it cannot read, or
+  NOMADS not answering, is a `::warning::` in the run's summary.
   The far workflow asks again at its start, so a second start draws nothing
   twice. The far manifest is read from `radar.seawiseweather.com` past the
   edge cache with a User-Agent of its own: Cloudflare refuses Python's default
@@ -250,9 +253,15 @@ run up to the app's three-hour stale bound.
   (`"tier": "far"`, `leadRange`, `runTime`), `regional/` (`"tier": "regional"`),
   `wind/`, `cloud/`. The main workflow's three publishes pass
   `--ignore-prefix forecast-far/`.
-- **No Actions cache.** Each run draws its whole set into a fresh folder;
-  `publish_r2.py` judges every delete on R2's own listing with `KEEP_RULES`,
-  which keeps a set 135 minutes from its replacement. No GitHub Pages.
+- **No carry in the Actions cache** (pip's own cache aside). Each run draws its
+  whole set into a fresh folder; `publish_r2.py` judges every delete on R2's
+  own listing with `KEEP_RULES`, which keeps a set 135 minutes from its
+  replacement, and is given ten minutes (`--deadline 600`), not the main
+  workflow's two: nothing waits on this group, and each run puts its whole set
+  under new names. No GitHub Pages.
+- **The main publishes never list it.** With `--ignore-prefix`, `publish_r2.py`
+  lists the bucket's top level and then only the folders not ignored, so the
+  regional and far tiers' keys add nothing to the measured radar's publish.
 
 ```bash
 HRRR_RUN=2026120413 HRRR_CACHE_DIR=/tmp/hrrr python render.py --leads far --out out/forecast-far
@@ -261,3 +270,8 @@ HRRR_RUN=2026120413 HRRR_CACHE_DIR=/tmp/hrrr python wind.py --leads far --out ou
 HRRR_RUN=2026120413 HRRR_CACHE_DIR=/tmp/hrrr python cloud.py --leads far --out out/forecast-far/cloud
 python far_gate.py --run 2026120413                 # would the far tier be drawn now?
 ```
+
+On a Mac the renderer's worker pool spawns rather than forks, and its workers
+then see no grid (SeaWise L-292, L-359): run these on Linux, as the runner
+does, or through a wrapper that hands each worker the lead's arrays (the
+12-hour lane's dry run, 2026-12-04).

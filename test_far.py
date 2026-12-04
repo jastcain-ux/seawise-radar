@@ -94,11 +94,13 @@ class ManifestWordTests(unittest.TestCase):
 
 
 class FakeNOMADS:
-    """Answers each request with bytes named by its URL and Range, counting what was asked."""
+    """Answers each request with bytes named by its URL and Range, as long as a closed range asks (or `short`
+    bytes fewer), counting what was asked."""
 
-    def __init__(self, fail=()):
+    def __init__(self, fail=(), short=0):
         self.asked = []
         self.fail = set(fail)
+        self.short = short
 
     def __call__(self, req, timeout=None):
         key = (req.full_url, req.get_header("Range"))
@@ -106,6 +108,10 @@ class FakeNOMADS:
         if req.full_url in self.fail:
             raise urllib.error.HTTPError(req.full_url, 404, "Not Found", None, None)
         body = f"{req.full_url}|{req.get_header('Range')}".encode()
+        span = re.fullmatch(r"bytes=(\d+)-(\d+)", req.get_header("Range") or "")
+        if span:
+            length = int(span.group(2)) - int(span.group(1)) + 1 - self.short
+            body = (body * (length // len(body) + 1))[:length]
 
         class Answer:
             def read(self):
@@ -162,6 +168,25 @@ class OneDownloadPerLeadTests(unittest.TestCase):
         with self.assertRaises(ConnectionResetError):
             grib_cache.get(GRIB, (0, 99), root=self.root, opener=nomads)
         self.assertEqual(os.listdir(self.root), [])
+
+    def test_a_range_that_came_back_short_is_used_once_and_never_kept(self):
+        # A file still growing can answer a closed range with fewer bytes: that reader gets them, as before the
+        # cache, and the next asks NOMADS again instead of reading a short copy (the far tier's reader, N7).
+        nomads = FakeNOMADS(short=10)
+        first = grib_cache.get(GRIB, (100, 199), root=self.root, opener=nomads)
+        self.assertEqual(len(first), 90)
+        grib_cache.get(GRIB, (100, 199), root=self.root, opener=nomads)
+        self.assertEqual(len(nomads.asked), 2)
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_a_copy_that_cannot_be_written_costs_only_the_copy(self):
+        blocked = os.path.join(self.root, "not-a-folder")
+        with open(blocked, "w") as f:
+            f.write("a file where the copies would go")
+        nomads = FakeNOMADS()
+        body = grib_cache.get(GRIB, (0, 99), root=blocked, opener=nomads)
+        self.assertEqual(len(body), 100, "the answer still reaches the renderer")
+        self.assertEqual(len(nomads.asked), 1)
 
     def test_without_a_cache_every_read_asks_nomads_as_the_near_tier_always_has(self):
         nomads = FakeNOMADS()

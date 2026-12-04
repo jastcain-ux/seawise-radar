@@ -2,27 +2,33 @@
 
 Asked every tick by radar.yml's forecast job, after the near tier's own render, and asked again by
 forecast-far.yml at its own start, so a second start for the same run (two ticks, one queued behind the
-other) draws nothing twice. The decision is `decide_far`, pure and pinned by `test_far_gate.py`; this
-file's `main` only gathers its inputs.
+other) draws nothing twice. The decision is `decide_far`, pure; `check` gathers its inputs through the
+network functions it is given; both are pinned by `test_far_gate.py`, and `main` only wires them up.
 
 Two questions, and the far tier is drawn only when both answer yes:
 
-1. **Has NOMADS published the run's last far files?** `wrfsubhf15` (leads 14:15 to 14:45) and
+1. **Does the far manifest need drawing again, by `gate.decide`'s own test?** A newer run, a short set
+   (a lead NOMADS skipped from the close cells or the national frame is retried at the next tick; the
+   regional pictures, wind and cloud come again with the next run, as the near tier's do), a changed
+   cell layout or a changed colour rule, so a restyle that redraws the near tier redraws the far tier
+   too. The far manifest is read from R2 past the edge cache (a fresh query, as the app's `freshQuery()`
+   asks), never from a cache. Asked first: about three ticks in four the set is current, and then NOMADS
+   is not asked at all, so its slowness stays off the main workflow's path.
+2. **Has NOMADS published the run's last far files?** `wrfsubhf15` (leads 14:15 to 14:45) and
    `wrfsfcf15` (f15: the radar's last lead, and wind and cloud). f15 lands 7 to 12 minutes after f09,
    the near tier's last lead (measured 2026-12-04, the plan's section 2), so the far job cannot start
    with the near one; usually it starts at the end of the near job's own render tick, else on the next.
-2. **Does the far manifest need drawing again, by `gate.decide`'s own test?** A newer run, a short set
-   (a lead NOMADS skipped is retried at the next tick), a changed cell layout or a changed colour rule,
-   so a restyle that redraws the near tier redraws the far tier too. The far manifest is read from R2
-   past the edge cache (a fresh query, as the app's `freshQuery()` asks), never from a cache.
 
-The run is the near tier's (`--near-manifest`, the forecast job's own site after its render; or `--run`,
-which forecast-far.yml takes from the dispatch; or, run by hand with neither, R2's near manifest): both
-tiers draw one run, and the app pairs a far set with the near set within an hour of its run.
+The run is the near tier's (`--near-manifest`, the forecast job's own site after its render, and then
+nothing else; or `--run`, which forecast-far.yml takes from the dispatch; or, with neither, R2's near
+manifest, `--near-url`): both tiers draw one run, and the app pairs a far set with the near set within an
+hour of its run.
 
 **Never a crash, never a guess.** NOMADS not answering, the far manifest unreadable (anything but a 404,
 which means nothing is published yet), no near run known, or a far set holding a newer run than the near
-tier's (never rolled back) each draw nothing, and the next tick asks again.
+tier's (never rolled back) each draw nothing, and the next tick asks again. An unreadable answer is said as
+a `::warning::`, so a far tier that stalls (R2's host refusing a runner, NOMADS down) shows in the run's
+summary, not only in its log.
 
 Writes `draw=true` or `draw=false`, and `run=YYYYMMDDHH` when the run is known, to $GITHUB_OUTPUT, and
 always exits 0: the workflows read `draw`, so a check that broke writes nothing and nothing is drawn.
@@ -42,7 +48,7 @@ import gate
 UNREADABLE = object()
 
 # Short: radar.yml's forecast job waits for this check, and the next run of the measured radar waits for
-# that job (B-413). Two NOMADS indexes and one manifest, at most about half a minute when all are slow.
+# that job (B-413). Per socket wait, not per request; the bound that holds is the step's own two minutes.
 TIMEOUT_S = 10
 
 
@@ -83,10 +89,10 @@ def read_manifest(url, opener=urllib.request.urlopen):
     except urllib.error.HTTPError as err:
         if err.code == 404:
             return None
-        print(f"far gate: {url} answered {err.code}")
+        print(f"::warning::far gate: {url} answered {err.code}; nothing is decided on it (SeaWise D-447)")
         return UNREADABLE
     except Exception as err:  # noqa: BLE001 - a network fault or a bad body is no answer
-        print(f"far gate: reading {url} failed: {err}")
+        print(f"::warning::far gate: reading {url} failed: {err}; nothing is decided on it (SeaWise D-447)")
         return UNREADABLE
 
 
@@ -101,10 +107,10 @@ def published(urls, opener=urllib.request.urlopen):
             if err.code == 404:
                 missing = True
                 continue
-            print(f"far gate: NOMADS answered {err.code} for {url}")
+            print(f"::warning::far gate: NOMADS answered {err.code} for {url}; asked again next tick")
             return None
         except Exception as err:  # noqa: BLE001
-            print(f"far gate: NOMADS did not answer for {url}: {err}")
+            print(f"::warning::far gate: NOMADS did not answer for {url}: {err}; asked again next tick")
             return None
     return not missing
 
@@ -115,8 +121,9 @@ def last_file_minutes():
     return sorted({last - 15, last, max(far.FIELD_MINUTES)})
 
 
-def near_run(args):
-    """The near tier's run as YYYYMMDDHH, or None: `--run`, else `--near-manifest`, else `--near-url`."""
+def near_run(args, read_fn=None):
+    """The near tier's run as YYYYMMDDHH, or None: `--run`, else `--near-manifest` (and then nothing else), else
+    `--near-url`."""
     if far.is_run((args.run or "").strip()):
         return args.run.strip()
     if args.near_manifest:
@@ -127,39 +134,64 @@ def near_run(args):
             print(f"far gate: no near manifest at {args.near_manifest}: {err}")
             return None
     if args.near_url:
-        manifest = read_manifest(args.near_url)
+        manifest = (read_fn or read_manifest)(args.near_url)
         if isinstance(manifest, dict):
             return far.run_of(manifest.get("runTime"))
     return None
 
 
-def main():
+def check(args, layout, style, index_url, published_fn=None, read_fn=None):
+    """(draw, reason, run): the whole decision, its network reached only through the functions given.
+
+    `layout` is `cells` (the far tier draws the near tier's close cells and national frame), `style` the colour
+    rule the code holds (`gate.style_now`), `index_url(run, minutes)` a NOMADS index's address. R2 is asked
+    first; NOMADS only when R2's far set would be drawn were f15 out.
+    """
+    published_fn = published_fn or published
+    read_fn = read_fn or read_manifest
+    want = gate.cells_wanted(layout)
+    expected = len(far.RADAR_MINUTES) * len(want)
+    run = near_run(args, read_fn)
+    if not far.is_run(run):
+        return decide_far(None, want, style, None, None, expected) + (None,)
+    far_published = read_fn(args.far_url)
+    draw, reason = decide_far(far_published, want, style, run, True, expected)
+    if not draw:
+        return draw, reason, run
+    f15 = published_fn([index_url(run, m) for m in last_file_minutes()])
+    return decide_far(far_published, want, style, run, f15, expected) + (run,)
+
+
+def write_output(path, draw, run):
+    """`draw=` and, when the run is known, `run=` for the workflow's next steps."""
+    if not path:
+        return
+    with open(path, "a") as f:
+        f.write(f"draw={'true' if draw else 'false'}\n")
+        if far.is_run(run):
+            f.write(f"run={run}\n")
+
+
+def parser():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run", default="", help="the near tier's run, YYYYMMDDHH")
-    ap.add_argument("--near-manifest", default="", help="the near tier's manifest on disk, for its run")
-    ap.add_argument("--near-url", default="", help="the near tier's manifest on R2, for its run when no other")
+    ap.add_argument("--near-manifest", default="", help="the near tier's manifest on disk, for its run, and nothing else")
+    ap.add_argument("--near-url", default=far.NEAR_MANIFEST_URL,
+                    help="the near tier's manifest on R2, for its run when neither of the above is given")
     ap.add_argument("--far-url", default=far.MANIFEST_URL)
-    args = ap.parse_args()
+    return ap
 
+
+def main(argv=None):
+    args = parser().parse_args(argv)
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import cells as layout
     import render
 
-    run = near_run(args)
-    f15 = None
-    if far.is_run(run):
-        f15 = published([render._url(run[:8], int(run[8:10]), m, ".idx") for m in last_file_minutes()])
-    want = gate.cells_wanted(layout)
-    far_published = read_manifest(args.far_url) if f15 else None
-    draw, reason = decide_far(far_published, want, gate.style_now(render), run, f15,
-                              len(far.RADAR_MINUTES) * len(want))
+    draw, reason, run = check(args, layout, gate.style_now(render),
+                              index_url=lambda r, m: render._url(r[:8], int(r[8:10]), m, ".idx"))
     print(f"far gate: {'draw' if draw else 'skip'}: {reason}")
-    out = os.environ.get("GITHUB_OUTPUT")
-    if out:
-        with open(out, "a") as f:
-            f.write(f"draw={'true' if draw else 'false'}\n")
-            if far.is_run(run):
-                f.write(f"run={run}\n")
+    write_output(os.environ.get("GITHUB_OUTPUT"), draw, run)
     return 0
 
 

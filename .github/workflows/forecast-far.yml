@@ -71,13 +71,14 @@ jobs:
 
       # radar.yml's two questions (far_gate.py), asked again: a start queued behind
       # another for the same run finds the set current and draws nothing. The run
-      # comes in through the environment, never pasted into the command. "draw" is
-      # the gate's alone: a check that broke writes nothing, and nothing below runs.
+      # comes in through the environment, never pasted into the command; blank (a
+      # start by hand), it is the run R2's near manifest holds. "draw" is the gate's
+      # alone: a check that broke writes nothing, and nothing below runs.
       - name: Ask again whether the far tier needs drawing
         id: check
         env:
           RUN: ${{ inputs.run }}
-        run: python far_gate.py --run "$RUN" --near-url https://radar.seawiseweather.com/manifest.json
+        run: python far_gate.py --run="$RUN"
 
       # The set the far gate counts: without it the tier is not published at all
       # (publish_r2.py refuses a prefix without its own manifest.json).
@@ -128,6 +129,9 @@ jobs:
           python prune.py --dir site/forecast-far/wind --keep-newer-than 135 --from-replacement
           python prune.py --dir site/forecast-far/cloud --keep-newer-than 135 --from-replacement
 
+      # Ten minutes, not the main workflow's two: nothing waits on this group, and
+      # each run puts its whole set under new names, so a short deadline on a slow
+      # R2 would stop every attempt before its manifests (the reader's S3).
       - name: Publish the far tier to R2 under its own prefix
         if: steps.check.outputs.draw == 'true'
         # The write keys reach this step alone, not checkout, pip, the tests or the renders.
@@ -135,4 +139,4 @@ jobs:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: python publish_r2.py --dir site/forecast-far --prefix forecast-far/
+        run: python publish_r2.py --dir site/forecast-far --prefix forecast-far/ --deadline 600

@@ -1,12 +1,20 @@
-"""The far tier's gate, pinned (SeaWise 12-hour radar, D-447; plan section 3.3). Pure; no network."""
+"""The far tier's gate, pinned (SeaWise 12-hour radar, D-447; plan section 3.3). No network.
+
+`decide_far` and `check` are pure here (the network is stubbed); `MainTests` runs `main()` itself, which imports
+`render` (numpy, eccodes): it runs wherever the renderer's packages are installed, as in every job that runs it.
+"""
 import argparse
+import contextlib
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 import urllib.error
+from unittest import mock
 
+import cells
 import far
 import far_gate
 from far_gate import UNREADABLE, decide_far
@@ -85,10 +93,175 @@ class FarGateTests(unittest.TestCase):
             self.assertFalse(draw, frames)
             self.assertIn("never rolled back", reason)
 
-    def test_the_far_gate_counts_the_far_tiers_frames(self):
-        # main() counts 24 leads by the cells the code lays out; a set of the near tier's 36 leads is not "short".
-        self.assertEqual(len(far.RADAR_MINUTES), 24)
-        self.assertFalse(gate(manifest(frames=EXPECTED))[0])
+
+
+# The far tier as the code lays it out: the near tier's 21 close cells and its national frame, 24 leads each.
+LAYOUT_CELLS = {n for n, _, _ in cells.FORECAST_CELL_ORIGINS} | {cells.NATIONAL_ID}
+WHOLE = 24 * len(LAYOUT_CELLS)
+
+
+def far_set(run="2026-12-04T13:00:00Z", frames=WHOLE):
+    return manifest(run=run, frames=frames, cells=LAYOUT_CELLS)
+
+
+def index_url(run, minutes):
+    return f"https://nomads/{run}/{minutes}.idx"
+
+
+class Net:
+    """R2 and NOMADS as the check sees them, recording every question."""
+
+    def __init__(self, far_answer=None, near_answer=None, f15=True):
+        self.far_answer, self.near_answer, self.f15 = far_answer, near_answer, f15
+        self.read, self.asked_nomads = [], []
+
+    def read_manifest(self, url):
+        self.read.append(url)
+        return self.near_answer if url == far.NEAR_MANIFEST_URL else self.far_answer
+
+    def published(self, urls):
+        self.asked_nomads.append(list(urls))
+        return self.f15
+
+
+def args(**kw):
+    base = vars(far_gate.parser().parse_args([]))
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+class CheckTests(unittest.TestCase):
+    """`check`, the whole decision main() makes, with the real cell layout and the network stubbed (reader S1)."""
+
+    def check(self, net, **kw):
+        return far_gate.check(args(**kw), cells, STYLE, index_url, published_fn=net.published,
+                              read_fn=net.read_manifest)
+
+    def test_a_whole_far_set_for_the_near_run_draws_nothing_and_asks_nomads_nothing(self):
+        net = Net(far_answer=far_set())
+        draw, reason, run = self.check(net, run=RUN)
+        self.assertEqual((draw, run), (False, RUN), reason)
+        self.assertIn("current and whole", reason)
+        self.assertEqual(net.read, [far.MANIFEST_URL])
+        self.assertEqual(net.asked_nomads, [], "R2 first: NOMADS is asked only when R2 says draw (reader N1)")
+
+    def test_the_whole_count_is_the_far_tiers_24_leads_not_the_near_tiers_36(self):
+        self.assertEqual(WHOLE, 528)
+        self.assertFalse(self.check(Net(far_answer=far_set(frames=528)), run=RUN)[0])
+        self.assertTrue(self.check(Net(far_answer=far_set(frames=527)), run=RUN)[0], "one frame short is short")
+
+    def test_an_older_far_run_is_drawn_for_the_near_run_once_f15_is_out(self):
+        net = Net(far_answer=far_set(run="2026-12-04T12:00:00Z"))
+        draw, reason, run = self.check(net, run=RUN)
+        self.assertEqual((draw, run), (True, RUN), reason)
+        self.assertEqual(net.asked_nomads, [[index_url(RUN, 885), index_url(RUN, 900)]])
+
+    def test_f15_not_out_or_nomads_silent_draws_nothing(self):
+        for f15 in (False, None):
+            draw, reason, run = self.check(Net(far_answer=None, f15=f15), run=RUN)
+            self.assertFalse(draw, f15)
+
+    def test_nothing_published_draws_once_f15_is_out(self):
+        self.assertTrue(self.check(Net(far_answer=None), run=RUN)[0])
+
+    def test_a_newer_far_run_or_an_unreadable_manifest_draws_nothing_and_asks_nomads_nothing(self):
+        for answer in (far_set(run="2026-12-04T14:00:00Z"), far_set(run="2026-12-04T14:00:00Z", frames=3), UNREADABLE):
+            net = Net(far_answer=answer)
+            self.assertFalse(self.check(net, run=RUN)[0])
+            self.assertEqual(net.asked_nomads, [])
+
+    def test_the_run_comes_from_the_near_manifest_on_disk_and_then_nothing_else(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "manifest.json")
+            with open(path, "w") as f:
+                json.dump({"runTime": "2026-12-04T11:00:00Z"}, f)
+            net = Net(far_answer=None, near_answer={"runTime": "2026-12-04T15:00:00Z"})
+            self.assertEqual(self.check(net, near_manifest=path)[2], "2026120411")
+            missing = Net(far_answer=None, near_answer={"runTime": "2026-12-04T15:00:00Z"})
+            draw, reason, run = self.check(missing, near_manifest=os.path.join(d, "gone.json"))
+            self.assertEqual((draw, run), (False, None), "the job's own site, never R2's near run instead")
+            self.assertEqual(missing.read, [])
+
+    def test_with_no_run_and_no_near_manifest_r2s_near_run_is_used(self):
+        net = Net(far_answer=None, near_answer={"runTime": "2026-12-04T15:00:00Z"})
+        draw, reason, run = self.check(net)
+        self.assertEqual((draw, run), (True, "2026120415"))
+        self.assertEqual(net.read, [far.NEAR_MANIFEST_URL, far.MANIFEST_URL])
+
+    def test_the_by_hand_default_is_r2s_near_manifest(self):
+        self.assertEqual(far_gate.parser().parse_args([]).near_url, far.NEAR_MANIFEST_URL)
+
+
+class WriteOutputTests(unittest.TestCase):
+
+    def test_draw_and_run_for_the_next_steps(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out")
+            far_gate.write_output(path, True, RUN)
+            far_gate.write_output(path, False, None)
+            with open(path) as f:
+                self.assertEqual(f.read(), f"draw=true\nrun={RUN}\ndraw=false\n")
+        far_gate.write_output(None, True, RUN)   # no GITHUB_OUTPUT: nothing written, no crash
+
+
+def renderer_packages():
+    try:
+        import eccodes  # noqa: F401
+        import numpy  # noqa: F401
+        return True
+    except Exception:  # noqa: BLE001 - not installed here
+        return False
+
+
+@unittest.skipUnless(renderer_packages(), "main() imports render, which needs the renderer's packages")
+class MainTests(unittest.TestCase):
+    """main() end to end, R2 and NOMADS stubbed, GITHUB_OUTPUT a temp file (the far tier's reader, S1)."""
+
+    def setUp(self):
+        # test_nowcast puts a stand-in for render in sys.modules when it loads; main() needs the real one, and the
+        # stand-in goes back after (as test_coverage_mask does).
+        self.stand_ins = {name: sys.modules.pop(name) for name in ("render",)
+                          if name in sys.modules and getattr(sys.modules[name], "__file__", None) is None}
+
+    def tearDown(self):
+        sys.modules.update(self.stand_ins)
+
+    def run_main(self, argv, net):
+        import render
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "github-output")
+            printed = io.StringIO()
+            with mock.patch.object(far_gate, "read_manifest", net.read_manifest), \
+                    mock.patch.object(far_gate, "published", net.published), \
+                    mock.patch.dict(os.environ, {"GITHUB_OUTPUT": out}), contextlib.redirect_stdout(printed):
+                self.assertEqual(far_gate.main(argv), 0)
+            with open(out) as f:
+                return f.read(), printed.getvalue(), render
+
+    def test_a_whole_far_set_with_the_codes_own_style_writes_draw_false(self):
+        import render
+        import gate
+        whole = far_set()
+        whole.update(gate.style_now(render))
+        written, printed, _ = self.run_main(["--run", RUN], Net(far_answer=whole))
+        self.assertEqual(written, f"draw=false\nrun={RUN}\n")
+        self.assertIn("current and whole", printed)
+
+    def test_an_older_far_run_writes_draw_true_and_the_near_run(self):
+        import render
+        import gate
+        older = far_set(run="2026-12-04T12:00:00Z")
+        older.update(gate.style_now(render))
+        net = Net(far_answer=older)
+        written, printed, render = self.run_main(["--run", RUN], net)
+        self.assertEqual(written, f"draw=true\nrun={RUN}\n")
+        self.assertEqual(net.asked_nomads, [[render._url(RUN[:8], int(RUN[8:]), m, ".idx") for m in (885, 900)]])
+        self.assertTrue(net.asked_nomads[0][0].endswith("hrrr.t13z.wrfsubhf15.grib2.idx"))
+        self.assertTrue(net.asked_nomads[0][1].endswith("hrrr.t13z.wrfsfcf15.grib2.idx"))
+
+    def test_f15_not_out_writes_draw_false(self):
+        written, _, _ = self.run_main(["--run", RUN], Net(far_answer=None, f15=False))
+        self.assertEqual(written, f"draw=false\nrun={RUN}\n")
 
 
 class Answer:
@@ -132,21 +305,34 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(seen[0].get_header("User-agent"), far.USER_AGENT,
                          "Cloudflare refuses Python's own User-Agent with a 403 (error 1010)")
 
-    def test_a_404_is_nothing_published_and_any_other_answer_is_unreadable(self):
+    def quietly(self, call):
+        """(the answer, what it printed): held back, or the workflow reads the warning as its own (as in
+        test_publish_r2's secrets test)."""
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            answer = call()
+        return answer, printed.getvalue()
+
+    def test_a_404_is_nothing_published_and_any_other_answer_is_unreadable_and_said(self):
         url = far.MANIFEST_URL
-        self.assertIsNone(far_gate.read_manifest(url, opener_for({url: 404}, [])))
-        for bad in (403, 500, 503, urllib.error.URLError("down"), TimeoutError("slow")):
-            self.assertIs(far_gate.read_manifest(url, opener_for({url: bad}, [])), UNREADABLE, bad)
-        self.assertIs(far_gate.read_manifest(url, opener_for({url: b"<html>not json"}, [])), UNREADABLE)
+        answer, printed = self.quietly(lambda: far_gate.read_manifest(url, opener_for({url: 404}, [])))
+        self.assertIsNone(answer)
+        self.assertEqual(printed, "", "nothing published yet is no fault")
+        for bad in (403, 500, 503, urllib.error.URLError("down"), TimeoutError("slow"), b"<html>not json"):
+            answer, printed = self.quietly(lambda: far_gate.read_manifest(url, opener_for({url: bad}, [])))
+            self.assertIs(answer, UNREADABLE, bad)
+            self.assertTrue(printed.startswith("::warning::"), (bad, printed))
 
     def test_nomads_lists_both_files_or_not_or_did_not_answer(self):
-        # Three answers, told apart: yes, not yet (a 404), and no answer at all.
+        # Three answers, told apart: yes, not yet (a 404), and no answer at all, which is said.
         a, b = "https://nomads/x.wrfsubhf15.grib2.idx", "https://nomads/x.wrfsfcf15.grib2.idx"
         self.assertIs(far_gate.published([a, b], opener_for({a: b"1", b: b"1"}, [])), True)
         self.assertIs(far_gate.published([a, b], opener_for({a: b"1", b: 404}, [])), False)
         self.assertIs(far_gate.published([a, b], opener_for({a: 404, b: b"1"}, [])), False)
-        self.assertIsNone(far_gate.published([a, b], opener_for({a: b"1", b: 503}, [])))
-        self.assertIsNone(far_gate.published([a, b], opener_for({a: urllib.error.URLError("down"), b: b"1"}, [])))
+        for bad in (503, urllib.error.URLError("down")):
+            answer, printed = self.quietly(lambda: far_gate.published([a, b], opener_for({a: b"1", b: bad}, [])))
+            self.assertIsNone(answer, bad)
+            self.assertTrue(printed.startswith("::warning::"), (bad, printed))
 
     def test_the_files_asked_hold_the_last_quarter_hours_and_the_last_hour(self):
         # 885 lives in wrfsubhf15 (with 855 and 870), 900 in wrfsfcf15, which wind and cloud read too.
