@@ -425,10 +425,10 @@ class FarDispatchTests(unittest.TestCase):
         self.assertIn("GH_TOKEN: ${{ github.token }}", self.start["text"])
         self.assertNotIn("python", self.start["text"])
         self.assertEqual(self.start["if"], "steps.far.outputs.draw == 'true'")
-        self.assertIn('run: gh workflow run forecast-far.yml --ref "${{ github.ref_name }}" -f run="$RUN"',
-                      self.start["text"])
+        self.assertIn('run: gh workflow run forecast-far.yml --ref "$REF" -f run="$RUN"', self.start["text"])
         self.assertIn("RUN: ${{ steps.far.outputs.run }}", self.start["text"],
                       "the run reaches the shell through the environment, never pasted into the command")
+        self.assertIn("REF: ${{ github.ref_name }}", self.start["text"], "and the branch name too")
 
     def test_the_dispatch_replayed(self):
         on = {"success()": True, "failure()": False, "cancelled()": False, "always()": True}

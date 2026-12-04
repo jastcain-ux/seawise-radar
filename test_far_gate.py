@@ -140,10 +140,11 @@ class ReadingTests(unittest.TestCase):
         self.assertIs(far_gate.read_manifest(url, opener_for({url: b"<html>not json"}, [])), UNREADABLE)
 
     def test_nomads_lists_both_files_or_not_or_did_not_answer(self):
+        # Three answers, told apart: yes, not yet (a 404), and no answer at all.
         a, b = "https://nomads/x.wrfsubhf15.grib2.idx", "https://nomads/x.wrfsfcf15.grib2.idx"
-        self.assertTrue(far_gate.published([a, b], opener_for({a: b"1", b: b"1"}, [])))
-        self.assertFalse(far_gate.published([a, b], opener_for({a: b"1", b: 404}, [])))
-        self.assertFalse(far_gate.published([a, b], opener_for({a: 404, b: b"1"}, [])))
+        self.assertIs(far_gate.published([a, b], opener_for({a: b"1", b: b"1"}, [])), True)
+        self.assertIs(far_gate.published([a, b], opener_for({a: b"1", b: 404}, [])), False)
+        self.assertIs(far_gate.published([a, b], opener_for({a: 404, b: b"1"}, [])), False)
         self.assertIsNone(far_gate.published([a, b], opener_for({a: b"1", b: 503}, [])))
         self.assertIsNone(far_gate.published([a, b], opener_for({a: urllib.error.URLError("down"), b: b"1"}, [])))
 

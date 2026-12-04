@@ -394,8 +394,9 @@ jobs:
         timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.ref_name }}
           RUN: ${{ steps.far.outputs.run }}
-        run: gh workflow run forecast-far.yml --ref "${{ github.ref_name }}" -f run="$RUN"
+        run: gh workflow run forecast-far.yml --ref "$REF" -f run="$RUN"
 
       # A forecast name's stamp is its publication (render.py `_PUB`), and the gate
       # publishes about once an hour, so a window of 60 removed the previous set in

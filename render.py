@@ -650,8 +650,10 @@ def main():
         far.mark(manifest, leads, tier=None if args.regional else far.TIER)
     with open(os.path.join(args.out, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=1)
+    # With the far job's local copy (grib_cache) a second tier reads the bytes from disk, not from NOMADS.
     print(f"{len(leads)} lead times x {len(wanted_cells)} cells = {len(frames)} frames, "
-          f"{downloaded/1e6:.1f} MB pulled from NOMADS")
+          f"{downloaded/1e6:.1f} MB " + ("read from NOMADS or the local copy" if grib_cache.directory()
+                                         else "pulled from NOMADS"))
 
 
 if __name__ == "__main__":
