@@ -22,8 +22,8 @@ deliberate (a new layer is never taken by a publish that forgot it); retiring a 
 site any file another owner holds (said as a warning). This script's `--keep` does the same to a carried folder
 before a run draws into it: while a workflow has no carry of its own (its first run after the split), its restore
 falls back to the last carry of the one workflow before the split (`helmcast-radar-…`, which held every layer); each
-keeps only its own layers of it, so neither carries the other's files for ever. It always exits 0 and the step is continue-on-error: a broken
-tidy only leaves extra files on the runner, which `publish_r2.py` never publishes.
+keeps only its own layers of it, so neither carries the other's files for ever. It always exits 0 and the step is
+continue-on-error: a broken tidy only leaves extra files on the runner, which `publish_r2.py` never publishes.
 """
 import argparse
 import os

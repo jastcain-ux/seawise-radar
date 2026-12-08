@@ -166,9 +166,11 @@ jobs:
       # Measured radar, every run. Cheap: one or two new frames per run,
       # about 1.5 MB in and 400 KB out each. The tests are the measured code's
       # and the code it shares with the forecast (render, cells, prune). The
-      # forecast's own (its gates, the far tier, the carry check) and the
-      # workflow files' pins run in forecast.yml and before every push, so a
-      # fault there no longer stops this job.
+      # tests of the forecast's own code (its gates, the far tier, the carry
+      # check) and the workflow files' pins run in forecast.yml and before
+      # every push, so a failing one of those no longer stops this job. (A
+      # fault that breaks far.py or grib_cache.py on import still would:
+      # render.py imports them, and observed.py and nowcast.py import render.)
       - name: Unit tests for the renderer maths
         run: python -m unittest test_cells test_nowcast test_render test_steps test_prune test_coverage_mask test_canada test_lightning test_layers
 

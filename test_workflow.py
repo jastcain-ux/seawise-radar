@@ -190,6 +190,34 @@ def concurrency_of(path):
     return m and (m.group(1), m.group(2))
 
 
+def cache_steps(path):
+    """Every actions/cache step of every job: {"job", "name", "kind", "key", "restore_keys"}, read from the step's own
+    text in any order of its keys."""
+    found = []
+    for job, spec in jobs_of(path).items():
+        for step in steps_of(spec["text"]):
+            m = re.search(r"uses: actions/cache/(restore|save)@", step["text"])
+            if not m:
+                continue
+            lines = step["text"].split("\n")
+            key = next((l.split("key: ", 1)[1].strip() for l in lines if l.strip().startswith("key: ")), None)
+            restore_keys = []
+            for i, l in enumerate(lines):
+                if l.strip().startswith("restore-keys:"):
+                    value = l.split("restore-keys:", 1)[1].strip()
+                    if value == "|":
+                        indent = len(l) - len(l.lstrip())
+                        for more in lines[i + 1:]:
+                            if not more.strip() or len(more) - len(more.lstrip()) <= indent:
+                                break
+                            restore_keys.append(more.strip())
+                    elif value:
+                        restore_keys.append(value)
+            found.append({"job": job, "name": step["name"], "kind": m.group(1), "key": key,
+                          "restore_keys": restore_keys})
+    return found
+
+
 class MeasuredWorkflowTests(unittest.TestCase):
     """radar.yml keeps the measured frames, lightning, the nowcast and their R2 copies, and starts forecast.yml."""
 
@@ -262,7 +290,8 @@ class MeasuredWorkflowTests(unittest.TestCase):
                        "test_coverage_mask", "test_canada", "test_lightning", "test_layers"):
             self.assertIn(module, line)
         for module in ("test_gate", "test_far", "test_far_gate", "test_carry_check", "test_site_check", "test_workflow"):
-            self.assertNotIn(module, line, "the forecast's own code, and the workflow files' pins, never stop this job")
+            self.assertNotIn(module, line, "a failing test of the forecast's own code, or of the workflow files, "
+                                           "never stops this job")
 
     def test_the_measured_half_publishes_without_waiting_for_the_nowcast(self):
         measured = self.jobs["measured"]
@@ -495,26 +524,35 @@ class TwoWorkflowsTests(unittest.TestCase):
                                   REGIONAL: ("seawise-radar-forecast-regional", "false"),
                                   FAR: ("seawise-radar-forecast-far", "false")})
 
-    def test_no_cache_family_restores_anothers_carry_but_the_forecasts_one_fallback(self):
-        saves, restores = {}, {}
-        for path in WORKFLOWS:
-            text = text_of(path)
-            saves[path] = re.findall(r"actions/cache/save@\S+\n        with:\n          path: \S+\n          key: (\S+)", text)
-            m = re.search(r"restore-keys: (?:\|\n((?:            \S+\n)+)|(\S+)\n)", text)
-            restores[path] = ([l.strip() for l in m.group(1).split("\n") if l.strip()] if m and m.group(1)
-                              else [m.group(2)] if m else [])
-        self.assertEqual(restores[RADAR], ["helmcast-measured-", "helmcast-radar-"])
-        self.assertEqual(restores[FORECAST], ["helmcast-forecast-", "helmcast-radar-"])
+    def test_no_cache_family_restores_anothers_carry_and_the_old_family_is_only_read(self):
+        # Every cache step of every job, its key and restore-keys read from its own text in any order (the re-check
+        # reader's note 1: a regex over the file missed a step written key-before-path, and all but one restore).
+        steps = {path: cache_steps(path) for path in WORKFLOWS}
+        restores = {path: [s for s in found if s["kind"] == "restore"] for path, found in steps.items()}
+        saves = {path: [s["key"] for s in found if s["kind"] == "save"] for path, found in steps.items()}
+        for path, own in ((RADAR, ["helmcast-measured-", "helmcast-radar-"]),
+                          (FORECAST, ["helmcast-forecast-", "helmcast-radar-"])):
+            self.assertTrue(restores[path], path)
+            for step in restores[path]:
+                self.assertEqual(step["restore_keys"], own, f"{path} {step['job']}: its own carries first, then the "
+                                                            "one workflow's from before the split")
         for path, keys in saves.items():
             for key in keys:
-                firsts = [other for other, prefixes in restores.items() if prefixes and key.startswith(prefixes[0])]
-                self.assertEqual(firsts, [path], f"{path} saves {key}")
+                firsts = [other for other, found in restores.items() for step in found
+                          if step["restore_keys"] and key.startswith(step["restore_keys"][0])]
+                self.assertEqual(set(firsts), {path}, f"{path} saves {key}")
                 # Nothing saves under the one workflow's old prefix any more, so both fallbacks end once its carries
                 # are evicted, and "the restore found nothing" can fire again (the build reader's S1).
                 self.assertFalse(key.startswith("helmcast-radar-"), f"{path} saves {key}")
-        # The fallback reaches radar.yml's carries only, never the tiers'.
-        for key in saves[REGIONAL]:
-            self.assertFalse(key.startswith("helmcast-"), key)
+                for other, found in restores.items():
+                    if other != path:
+                        for step in found:
+                            for prefix in step["restore_keys"]:
+                                self.assertFalse(key.startswith(prefix), f"{other} could restore {path}'s {key}")
+        for path in WORKFLOWS:
+            self.assertIsNone(re.search(r"^\s*key: helmcast-radar-", text_of(path), re.M), path)
+        self.assertEqual(len(saves[RADAR]), 2)
+        self.assertEqual(len(saves[FORECAST]), 2)
 
     def test_every_action_is_on_node_24(self):
         for path in WORKFLOWS:
