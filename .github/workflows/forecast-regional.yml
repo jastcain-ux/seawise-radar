@@ -2,15 +2,14 @@
 # 12 pictures of 24 degrees for each of the 36 leads of one HRRR run, under
 # forecast-regional/ in R2, with a manifest of its own.
 #
-# A workflow of its own, not a job in radar.yml: that workflow's concurrency
-# group holds the next timer start until every job of a run has ended, so a
-# 7-minute tier job there would stretch every cycle past the 15-minute slot;
-# and its publishes delete every bucket key the site lacks, so the tier lives
-# under a prefix those publishes are told to ignore (publish_r2.py). It is
-# started by radar.yml's forecast job with the run it rendered, so both come
-# from one run; the app draws the tier only when its runTime matches the
-# forecast manifest's. No GitHub Pages: 1.0 (12) reads Pages and never sees
-# the tier; 1.1 reads R2 (SeaWise D-205).
+# A workflow of its own: a concurrency group holds its next start until every
+# job of a run has ended, so a 7-minute tier job inside another workflow would
+# stretch that one's cycle (B-413); and the main publishes delete keys their
+# site lacks, so the tier lives under a prefix neither main publish owns
+# (layers.py, publish_r2.py). It is started by forecast.yml's forecast job with
+# the run it rendered (radar.yml's until B-413's fix), so both come from one
+# run; the app draws the tier only when its runTime matches the forecast
+# manifest's. R2 alone, as every layer since GitHub Pages was retired (D-451).
 name: SeaWise radar, regional forecast tier
 
 on:
@@ -33,9 +32,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -51,7 +50,7 @@ jobs:
 
       # The previous set is carried so prune.py can keep it an hour (item 21).
       - name: Restore the published tier
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: site/forecast-regional
           key: seawise-radar-forecast-regional-${{ github.run_id }}-${{ github.run_attempt }}
@@ -62,7 +61,7 @@ jobs:
           HRRR_RUN: ${{ inputs.run }}
         run: python render.py --regional --out site/forecast-regional
 
-      # 135, as the main workflow's forecast prune: the stamp is the publication,
+      # 135, as forecast.yml's forecast prune: the stamp is the publication,
       # about an hour apart, so 60 would remove the previous set as it is replaced.
       # Counted from when the next set replaced it, not from its own stamp (B-293):
       # after a gap of 135 minutes or more the set just replaced would otherwise go
@@ -71,7 +70,7 @@ jobs:
         run: python prune.py --dir site/forecast-regional --keep-newer-than 135 --from-replacement
 
       - name: Carry the tier to the next run
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: site/forecast-regional
           key: seawise-radar-forecast-regional-${{ github.run_id }}-${{ github.run_attempt }}

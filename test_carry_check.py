@@ -1,4 +1,4 @@
-"""The forecast job's carry check (SeaWise B-331), against a stand-in for GitHub's cache list. No network."""
+"""forecast.yml's carry check (SeaWise B-331), against a stand-in for GitHub's cache list. No network."""
 import contextlib
 import io
 import json
@@ -11,7 +11,7 @@ import urllib.parse
 import carry_check as c
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-KEY = "helmcast-radar-41495299631-1-full"
+KEY = "helmcast-forecast-41495299631-1"
 
 
 class Answers:
@@ -47,7 +47,7 @@ class CarryCheckTests(unittest.TestCase):
         self.assertEqual(len(ask.requests), 1)
 
     def test_only_the_exact_key_counts_the_filter_being_a_prefix(self):
-        ask = Answers(*[caches(KEY + "-again", KEY.replace("-full", "-nowcast"))] * c.TRIES)
+        ask = Answers(*[caches(KEY + "-again", KEY + "0")] * c.TRIES)  # both start with KEY, as the filter answers
         self.assertEqual(c.find("o/r", KEY, "t", ask, sleep=lambda s: None), "false")
 
     def test_a_key_listed_late_is_found(self):

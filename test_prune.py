@@ -228,7 +228,7 @@ class ForecastPruneTests(unittest.TestCase):
                          ["gulf-east-refc-0015.png"])
 
     def test_both_forecast_workflows_prune_from_replacement(self):
-        radar = self.read(os.path.join(".github", "workflows", "radar.yml"))
+        radar = self.read(os.path.join(".github", "workflows", "forecast.yml"))
         self.assertIn("python prune.py --dir public --keep-newer-than 135 --from-replacement\n", radar)
         regional = self.read(os.path.join(".github", "workflows", "forecast-regional.yml"))
         self.assertIn("python prune.py --dir site/forecast-regional --keep-newer-than 135 --from-replacement\n", regional)
@@ -237,16 +237,16 @@ class ForecastPruneTests(unittest.TestCase):
         # The edge B-282's build named: a partial newer set would count as the replacer of the set before it.
         # The radar root and the regional tier never carry one: their render steps stop the job, and the
         # carry step after them has no `if:` that would run it anyway.
-        radar = self.read(os.path.join(".github", "workflows", "radar.yml"))
+        radar = self.read(os.path.join(".github", "workflows", "forecast.yml"))
         render = radar.index("- name: Render forecast frames when NOMADS has a newer run")
-        carry = radar.index("- name: Carry the frames to the next run\n")
+        carry = radar.index("- name: Carry the forecast to the next run\n")
         self.assertLess(render, carry)
         self.assertNotIn("continue-on-error", radar[render:radar.index("- name: Start the regional tier")])
         # The carry has no `if:`; the carry check's steps after it (B-331) have conditions on its outputs, but
         # none names a status function, so none runs once a step before it has failed.
         self.assertNotIn("if:", radar[carry:radar.index("- name: Check the carry landed")])
         for status in ("always()", "failure()", "cancelled()"):
-            self.assertNotIn(status, radar[carry:radar.index("- name: Publish everything")])
+            self.assertNotIn(status, radar[carry:radar.index("- name: Hand the forecast to the R2 copy")])
         regional = self.read(os.path.join(".github", "workflows", "forecast-regional.yml"))
         step = regional[regional.index("- name: Render the regional tier"):regional.index("- name: Prune pictures")]
         self.assertNotIn("continue-on-error", step)
@@ -278,7 +278,7 @@ class FieldSourceTests(unittest.TestCase):
         self.check_field_script("wind.py", "wind")
 
     def test_the_workflow_prunes_cloud_and_wind_from_replacement(self):
-        src = self.read(os.path.join(".github", "workflows", "radar.yml"))
+        src = self.read(os.path.join(".github", "workflows", "forecast.yml"))
         for d in ("public/cloud", "public/wind"):
             self.assertIn(f"python prune.py --dir {d} --keep-newer-than 135 --from-replacement "
                           f"--unstamped-as-old-as-stamped", src)

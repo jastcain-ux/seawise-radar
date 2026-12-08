@@ -263,8 +263,8 @@ class MainTests(unittest.TestCase):
         written, _, _ = self.run_main(["--run", RUN], Net(far_answer=None, f15=False))
         self.assertEqual(written, f"draw=false\nrun={RUN}\n")
 
-    def test_run_as_radar_yml_runs_it_every_tick(self):
-        # The exact line in radar.yml's forecast job (test_workflow pins it there): the near run from the job's own
+    def test_run_as_forecast_yml_runs_it_every_tick(self):
+        # The exact line in forecast.yml's forecast job (test_workflow pins it there): the near run from the job's own
         # manifest (the re-check reader's note 3: a renamed option would fail every tick, quietly).
         import render
         import gate

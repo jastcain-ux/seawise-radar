@@ -43,28 +43,51 @@ python render.py --out out
 
 Writes `refc-f01.png` … `refc-f06.png` and `manifest.json` into `out/`.
 
-## Setting up the hourly job
+## The workflows
 
-The workflow in `workflow/hrrr-radar.yml` is meant to live in a **separate
-public repository**, because the app repo is private and private repos get
-neither unlimited Actions minutes nor free Pages hosting. Nothing sensitive is
-published by doing this — it is a script reading public NOAA data.
+These live in a **separate public repository**, because the app repo is
+private and private repos do not get unlimited Actions minutes. Nothing
+sensitive is published by doing this — it is a script reading public NOAA data.
+Every picture goes to the Cloudflare R2 bucket `seawise-radar`, served at
+`https://radar.seawiseweather.com` (`publish_r2.py`, below); its three secrets
+are the repository's.
 
-1. Create a public repo, e.g. `helmcast-radar`
-2. Copy `render.py`, `requirements.txt`, and `workflow/hrrr-radar.yml`
-   (as `.github/workflows/hrrr-radar.yml`) into it
-3. In that repo: **Settings → Pages → Source → GitHub Actions**
-4. Run the workflow once by hand from the Actions tab to check it
+- **`radar.yml`, the measured radar**, started every 15 minutes by the outside
+  timer (SeaWise D-169, a Cloudflare Worker that dispatches it) and by GitHub's
+  own schedule when that fires: the measured frames, lightning, the nowcast and
+  their R2 copies, in the concurrency group `helmcast-radar`. Its first job starts
+  `forecast.yml`.
+- **`forecast.yml`, the near forecast** (SeaWise B-413's fix): the gate, the
+  radar forecast to 9 hours, wind and cloud, and the starts of the two tiers below,
+  in a group of its own, `seawise-radar-forecast`, so its render ticks (about one
+  in four, up to about a quarter of an hour) never hold the next measured run back.
+- **`forecast-regional.yml` and `forecast-far.yml`**, the tiers, each started by
+  `forecast.yml` and each in its own group, under its own prefix on R2.
 
-Frames then appear at `https://<user>.github.io/helmcast-radar/manifest.json`.
+**Why two, and why only now.** Until B-413's fix the forecast ran inside
+`radar.yml`: GitHub Pages, the first host, took whole sites, so a forecast
+deployed from another workflow would have published a site without the measured
+frames. Render ticks then ran 14 to 27 minutes against the 15-minute timer, and
+the measured radar waited behind them, now and then past the app's 30 minutes
+(B-413). GitHub Pages was retired and its site taken down (SeaWise D-451: no App
+Store build since 1.0 (13) and no Android build read it), which freed the split.
 
-## Before launch
+**One bucket, two publishers.** Each owns its own folders (`layers.py`):
+`radar.yml` `observed/`, `lightning/` and `nowcast/`; `forecast.yml` the files in
+the bucket's root (the forecast frames and `manifest.json`), `wind/` and `cloud/`;
+the tiers their prefixes. `publish_r2.py --layers measured|forecast` lists,
+puts, deletes and checks only its owner's keys, so neither publish can delete a
+set of the other's that a phone is loading, or put an older copy of the other's
+manifest back (`test_publish_r2.OwnersOfOneBucket` pins each exclusion). A key
+under a folder nobody owns is left alone by both.
 
-GitHub Pages is fine for testing and early users — its bandwidth allowance
-covers tens of thousands of sessions a month — but it is not intended as a
-production CDN for a commercial app. Move the publish step to object storage
-(Cloudflare R2 has no egress fees) when there are enough subscribers for it to
-matter. Only the last step of the workflow changes; the renderer does not.
+**Two caches.** Each workflow carries its own folder between runs in the
+Actions cache: `helmcast-radar-…` the measured layers, `helmcast-forecast-…` the
+forecast's. Neither prefix matches the other's keys; `forecast.yml` falls back
+to `helmcast-radar-` only when it has no carry of its own. So the first runs
+after the split restore the one workflow's last carry, which holds every layer,
+and `layers.py --keep` drops the other workflow's half of it before anything is
+drawn.
 
 ## Rules that are not negotiable
 
@@ -161,47 +184,49 @@ feed is in when at most one of the eight is absent. The manifest says so under
 installed builds ignore; with no block nothing is known. On NOAA's own files it
 read out at four moments inside the 2023 outage and in at four outside it.
 
-## publish_r2.py — the copy in Cloudflare R2
+## publish_r2.py — publishing to Cloudflare R2
 
-Since 2026-10-04 (SeaWise D-199) every run also copies both sites it gives
-GitHub Pages into the R2 bucket `seawise-radar`, served at
-`https://radar.seawiseweather.com` with the same paths. The app reads that
-address from 1.1; GitHub Pages keeps publishing for every older build.
+Since 2026-10-04 (SeaWise D-199) every run copies what it drew into the R2
+bucket `seawise-radar`, served at `https://radar.seawiseweather.com`. The app
+reads that address from 1.1; since B-413's fix it is the only host (D-451).
 
-- **Its own jobs**, `r2-measured` and `r2-full`, each unpacking the Pages
-  artifact its deploy uses, and `r2-nowcast` between them, the measured half
-  with the new nowcast, which R2 alone gets (SeaWise B-20: the nowcast is
-  drawn in its own job after the measured publish, and Pages takes it with the
-  full site). No deploy needs them, and a failure leaves the run
-  green with an error line. **They must stay short:** runs go one at a time, so
-  the next run's Pages deploys wait for them. Each call has a 5 s connect and
-  10 s read timeout and one retry, a publish stops at a 120 s deadline before its
-  next stage, and each job has a 4-minute timeout.
+- **Its own jobs**: in `radar.yml`, `r2-measured` (the measured frames and
+  lightning, as soon as they are drawn) and `r2-nowcast` (the same with the new
+  nowcast, or the measured files again when the nowcast job failed); in
+  `forecast.yml`, `r2-forecast`. Each takes the files its drawing job handed on
+  as an artifact, and a failure leaves the run green with an error line.
+  **They must stay short:** each workflow runs one run at a time, so its next
+  run waits for them (for `radar.yml`, the next measured frame). Each call has a
+  5 s connect and 10 s read timeout and one retry, a publish stops at a 120 s
+  deadline before its next stage, and each job has a 4-minute timeout.
+- **Whose keys:** `--layers measured` or `--layers forecast` (`layers.py`): the
+  publish sees only its owner's keys in the bucket and in its site, and says so
+  if the site holds another owner's files (it never publishes them).
 - **The order:** changed frames, then the manifests and `lightning/index.json`
   only if every frame landed, then deletes. "Changed" is by content (R2's ETag
   is the MD5 of a single-part upload), never by size or time.
 - **The check:** after each publish the bucket is listed again and must hold
   the run's files and nothing else but what the rules below keep on purpose (a
   held layer, a file the keep rule keeps, a delete left for the next run).
-- **Safety:** it refuses a directory without `observed/manifest.json`. It never
+- **Safety:** it refuses a measured site without `observed/manifest.json` and a
+  forecast site without the forecast's `manifest.json`. It never
   takes R2 back in time (SeaWise B-331): a layer whose pointer R2 holds newer is
   left as R2 has it, and a delete goes only where the prune's keep rule, judged
   on R2's own listing, would remove it (`lightning/`, which has no keep rule,
   deletes what the site lacks while the site holds its index). A layer the site lacks, R2 holding its
   pointer, is held as R2 has it (SeaWise B-346): no step deletes a layer's
   folder, so that happens only while a site regrows after a cache restore that
-  found nothing, and R2 then takes the new measured frames at once and keeps its
-  last forecast, cloud, wind and nowcast until the site has its own. (Until
-  batch 13 it refused a site without the forecast's `manifest.json`, or under
-  half the bucket's files, which held all of R2 for about an hour after a cache
-  loss; and a layer the site lacked was dropped.)
-- **GitHub Pages** takes whole sites, so before each Pages deploy
-  `site_check.py` asks whether the site holds every layer's pointer; one that
-  does not is not deployed, and Pages keeps its last whole site (SeaWise B-346).
+  found nothing (the measured site lacking its nowcast for a run, the forecast
+  site its cloud or wind until NOMADS gives them), and R2 then keeps its last
+  copy of that layer until the site has its own. (Until batch 13 it refused a
+  site without the forecast's `manifest.json`, or under half the bucket's files,
+  which held all of R2 for about an hour after a cache loss; and a layer the site
+  lacked was dropped. Until B-413's fix `site_check.py` also kept a site lacking a
+  layer off GitHub Pages; it went with Pages.)
 - **Retiring a layer** (the renderer no longer drawing one) takes two hand steps,
-  or it never leaves: remove its pointer from `site_check.LAYERS` (else Pages
-  never deploys again), and delete its folder from R2 by hand (R2 holds a layer
-  the site lacks).
+  or it never leaves: take its folder out of `layers.OWNERS` (and its keep rule
+  out of `KEEP_RULES`), and delete its folder from R2 by hand (R2 holds a layer
+  the site lacks, and no publish touches a folder nobody owns).
 - **Deletes** are one `DeleteObject` per key: free on R2, and no body checksum.
 - **Secrets:** `R2_ENDPOINT` (the account's S3 endpoint,
   `https://<account id>.r2.cloudflarestorage.com`, with no bucket on the end),
@@ -214,9 +239,9 @@ address from 1.1; GitHub Pages keeps publishing for every older build.
   respect them (the zone's default would stretch them to four hours).
 
 ```bash
-python -m unittest test_publish_r2                 # against an in-memory bucket
+python -m unittest test_publish_r2 test_layers     # against an in-memory bucket
 R2_ENDPOINT=... R2_ACCESS_KEY_ID=... R2_SECRET_ACCESS_KEY=... \
-  python publish_r2.py --dir public              # by hand, with the token's keys
+  python publish_r2.py --dir public --layers measured   # by hand, with the token's keys
 ```
 
 Its packages are pinned in `requirements-r2.txt`, installed only in its jobs.
@@ -231,11 +256,11 @@ fill the last hours of today's six-hour view, which today say "No wind
 published for this hour"). f15 rather than f14 keeps twelve hours for every
 run up to the app's three-hour stale bound.
 
-- **Its own workflow and concurrency group**, never `radar.yml`'s: that group
-  holds the next timer start until every job of a run has ended, and its render
-  ticks already run past the 15-minute slot (B-413).
+- **Its own workflow and concurrency group**: a group holds its next start
+  until every job of a run has ended, so ten more minutes an hour inside the
+  near forecast's or the measured radar's group would hold them back (B-413).
 - **Started by a check, not a guess.** f15 lands 7 to 12 minutes after f09, so
-  every tick `radar.yml`'s forecast job runs `far_gate.py`: does R2's far
+  every tick `forecast.yml`'s forecast job runs `far_gate.py`: does R2's far
   manifest need drawing by `gate.decide`'s own test (a newer run, a short set, a
   changed layout or colour rule), and, asked only then, has NOMADS the near
   run's f15 (`wrfsubhf15` and `wrfsfcf15`)? Both yes:
@@ -251,16 +276,15 @@ run up to the app's three-hour stale bound.
   bytes the close cells fetched. The near tier's jobs never set it.
 - **Under `forecast-far/` on R2**, a manifest per layer: `manifest.json`
   (`"tier": "far"`, `leadRange`, `runTime`), `regional/` (`"tier": "regional"`),
-  `wind/`, `cloud/`. The main workflow's three publishes pass
-  `--ignore-prefix forecast-far/`.
+  `wind/`, `cloud/`. Neither main publish owns `forecast-far/` (`layers.TIERS`).
 - **No carry in the Actions cache** (pip's own cache aside). Each run draws its
   whole set into a fresh folder; `publish_r2.py` judges every delete on R2's
   own listing with `KEEP_RULES`, which keeps a set 135 minutes from its
   replacement, and is given ten minutes (`--deadline 600`), not the main
   workflow's two: nothing waits on this group, and each run puts its whole set
-  under new names. No GitHub Pages.
+  under new names.
 - **What it costs the main publishes:** they list the whole bucket and drop
-  the far tier's keys afterwards, as they do the regional tier's: about seven
+  the keys they do not own afterwards, the far tier's among them: about seven
   more list requests each time a publish lists (twice), a second or two in all
   (an estimate). A folder-by-folder listing that
   skipped them was built and set aside: it was a listing mode R2 had never

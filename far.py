@@ -3,7 +3,7 @@
 Pure Python (no numpy, no eccodes), so the pure tests reach it. The plan is SeaWise's
 `docs/plans/2026-12-04-radar-12-hour.md`, section 3.
 
-**What it draws.** The near tier (radar.yml's forecast job) draws leads f00:15 to f09 every 15
+**What it draws.** The near tier (forecast.yml's forecast job) draws leads f00:15 to f09 every 15
 minutes (`render.FORECAST_MINUTES`), and wind and cloud f00 to f06 hourly. The far tier draws:
 
   - radar leads f09:15 to f15 every 15 minutes, 24 leads, for the 21 close cells, the national
@@ -17,8 +17,8 @@ minutes (`render.FORECAST_MINUTES`), and wind and cloud f00 to f06 hourly. The f
 **Where.** Under `forecast-far/` on R2, a layer per directory: the close cells and national frame
 (`manifest.json`, `"tier": "far"`), the regional pictures (`regional/`, `"tier": "regional"`, as the
 near tier's own), `wind/` and `cloud/`. Rendered by `forecast-far.yml`, a workflow of its own with its
-own concurrency group, so the far hours never hold the measured radar back (B-413); radar.yml's
-forecast job starts it (`far_gate.py`). The installed builds read none of it.
+own concurrency group, so the far hours never hold the measured radar or the near forecast back (B-413);
+forecast.yml's forecast job starts it (`far_gate.py`). The installed builds read none of it.
 """
 
 # Radar leads, minutes: f09:15 to f15, every 15 minutes (24).
@@ -31,7 +31,7 @@ FIELD_MINUTES = list(range(7 * 60, 15 * 60 + 1, 60))
 # The manifests' own word for the tier. The regional pictures keep "regional", as the near tier's do.
 TIER = "far"
 
-# The bucket prefix every far layer lives under; radar.yml's three publishes ignore it.
+# The bucket prefix every far layer lives under; neither main publish owns it (layers.TIERS).
 PREFIX = "forecast-far/"
 
 # Where phones (and the far gate) read the far tier: R2's public host.

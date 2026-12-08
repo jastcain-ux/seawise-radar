@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
-"""Did the forecast job's carry land? (SeaWise B-331.) Standard library only.
+"""Did forecast.yml's carry land? (SeaWise B-331.) Standard library only.
 
 `actions/cache/save` only warns when a save fails. When the forecast job's
 carry is lost after a new forecast was drawn, the next run restores an older
-carry, and its measured deploy hands GitHub Pages that older site, taking the
-new set away from a phone that holds the new manifest (R2 is guarded by
-publish_r2.py itself). So the forecast job asks GitHub's cache list for the
-carry's exact key, saves once more under another key when it is not there,
-asks again, and when that one is not there either, keeps this run's full site
-off Pages (`deploy-full`): Pages then never serves a set the next run lacks.
+carry, finds that forecast missing and draws it again: a slower tick, never an
+older forecast on R2 (publish_r2.py never takes R2 back to an older state, and
+keeps every set a phone may hold by R2's own listing). Until GitHub Pages was
+retired (SeaWise D-451) a lost carry also kept that run's site off Pages, which
+took whole sites. So the forecast job asks GitHub's cache list for the carry's
+exact key, saves once more under another key when it is not there, asks again,
+and when that one is not there either says so in the run's summary.
 
 Writes `found=true`, `found=false` or `found=unknown` to $GITHUB_OUTPUT.
 "false" only when GitHub answered and the key was in none of its answers,
 asked TRIES times WAIT_S apart (a save may take a moment to be listed);
 "unknown" when GitHub never answered, which the workflow treats as found:
-a broken check must never keep the forecast off Pages.
+a broken check never costs a second save for nothing, nor a warning.
 
 The token is GH_TOKEN's, read here and sent only to api.github.com.
 """

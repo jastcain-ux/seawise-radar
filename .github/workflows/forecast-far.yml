@@ -5,13 +5,13 @@
 # a manifest per layer (far.py).
 #
 # A workflow of its own, with a concurrency group of its own, as the regional tier
-# is: radar.yml's group holds the next timer start until every job of a run has
-# ended, and its render ticks already run past the 15-minute slot (B-413), so about
-# ten more minutes an hour there would hold the measured radar back further. Here the
-# far hours never delay it.
+# is: a group holds its next start until every job of a run has ended, so about ten
+# more minutes an hour inside another workflow would hold that one back (B-413).
+# Here the far hours never delay the measured radar or the near forecast.
 #
-# Started by radar.yml's forecast job (far_gate.py) with the near tier's run, once
-# NOMADS has that run's f15 and R2's far manifest needs drawing. This workflow asks
+# Started by forecast.yml's forecast job (far_gate.py) with the near tier's run, once
+# NOMADS has that run's f15 and R2's far manifest needs drawing. (Until B-413's fix
+# the near forecast was radar.yml's job, and so was this start.) This workflow asks
 # the same two questions again at its start and stops when the set is current, so a
 # second start for the same run draws nothing twice.
 #
@@ -26,9 +26,9 @@
 # test_workflow pins them to KEEP_RULES; in a fresh folder they find nothing to
 # remove.
 #
-# No GitHub Pages: no build that reads Pages reads the far tier (D-199). The
-# installed builds read nothing under forecast-far/; the twelve-hour view is the next
-# app builds'.
+# R2 alone, as every layer since GitHub Pages was retired (D-451). The installed
+# builds read nothing under forecast-far/; the twelve-hour view is the next app
+# builds'.
 name: SeaWise radar, far forecast tier
 
 on:
@@ -52,11 +52,11 @@ jobs:
     timeout-minutes: 25
     steps:
       # No token is needed past this step: nothing here pushes or dispatches.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -70,7 +70,7 @@ jobs:
       - name: Unit tests for the renderer maths, the gates and the publisher
         run: python -m unittest test_cells test_render test_gate test_far test_far_gate test_prune test_publish_r2
 
-      # radar.yml's two questions (far_gate.py), asked again: a start queued behind
+      # forecast.yml's two questions (far_gate.py), asked again: a start queued behind
       # another for the same run finds the set current and draws nothing. The run
       # comes in through the environment, never pasted into the command; blank (a
       # start by hand), it is the run R2's near manifest holds. "draw" is the gate's
@@ -130,7 +130,7 @@ jobs:
           python prune.py --dir site/forecast-far/wind --keep-newer-than 135 --from-replacement
           python prune.py --dir site/forecast-far/cloud --keep-newer-than 135 --from-replacement
 
-      # Ten minutes, not the main workflow's two: nothing waits on this group, and
+      # Ten minutes, not the main workflows' two: nothing waits on this group, and
       # each run puts its whole set under new names, so a short deadline on a slow
       # R2 would stop every attempt before its manifests (the reader's S3).
       - name: Publish the far tier to R2 under its own prefix

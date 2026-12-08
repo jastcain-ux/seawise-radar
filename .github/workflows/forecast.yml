@@ -1,0 +1,297 @@
+# The near forecast (SeaWise B-413's fix): HRRR's radar forecast every 15
+# minutes to 9 hours, wind and cloud, and the starts of the regional and far
+# tiers, published to Cloudflare R2 behind radar.seawiseweather.com.
+#
+# A workflow of its own, with a concurrency group of its own, as the regional
+# and far tiers already were. Until B-413's fix these steps were radar.yml's
+# forecast job: GitHub Pages took whole sites, so the forecast had to ride in
+# the measured radar's run, and on a tick that drew a new model run (about one
+# in four) that run took 14 to 27 minutes against the 15-minute timer, and the
+# next measured run waited in line behind it. GitHub Pages is retired (SeaWise
+# D-451), so here the forecast takes as long as it takes and the measured radar
+# never waits for it.
+#
+# Started at the top of every radar.yml tick (its start-forecast job) and by
+# hand; no schedule. A start that arrives while a run is under way waits, and a
+# later start replaces a waiting one (GitHub's one-waiting-run rule, L-375):
+# each run asks the gate afresh, so a start lost that way costs nothing.
+#
+# One R2 bucket, two publishers: this workflow owns the forecast in the site's
+# root, wind/ and cloud/ (layers.py), and its publish (`--layers forecast`)
+# never lists, puts or deletes radar.yml's measured, lightning or nowcast keys,
+# or the regional and far tiers'.
+#
+# Its own carry in the Actions cache (helmcast-forecast-...): the forecast's
+# folder as the last run left it, so the gate can tell a current run from a new
+# one and the prune keeps a replaced set an hour (B-293). Its first run after
+# the split falls back to the last carry of the one workflow before it
+# (helmcast-radar-...), which held the forecast too, and keeps only the
+# forecast's layers of it; with nothing at all it draws the newest run from
+# scratch, and R2 keeps its forecast until then (B-346).
+#
+# Setup is in ../README.md.
+name: SeaWise radar, near forecast
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: seawise-radar-forecast
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+# On ubuntu-24.04 by name, and the Node.js 24 majors of each action, as in
+# radar.yml (its notes).
+jobs:
+  forecast:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    # actions: write for two steps, the dispatches of the regional and far tiers'
+    # workflows (and read, for the carry check's look at the cache list).
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      # The write token is for the two dispatch steps and the carry checks (B-331) alone, which read GH_TOKEN; kept out
+      # of `.git/config`, so the renderer and its pinned packages never run with it readable (build 7's renderer
+      # reader, N-6.1). The carry checks run Python with -I -S, so no installed package's .pth file runs there.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install
+        run: pip install -r requirements.txt
+
+      - name: Unit tests for the renderer maths and the gates
+        run: python -m unittest test_cells test_render test_gate test_far test_far_gate test_prune test_carry_check test_layers test_workflow
+
+      # The forecast's folder from its last run. The key rolls every run, and
+      # `restore-keys` takes the newest of this workflow's carries; only when
+      # there is none, the newest of radar.yml's, which until the split held
+      # the forecast too (the next step keeps only the forecast's layers of it).
+      - name: Restore the published forecast
+        id: restore
+        uses: actions/cache/restore@v6
+        with:
+          path: public
+          key: helmcast-forecast-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            helmcast-forecast-
+            helmcast-radar-
+
+      - name: Say so when the restore found nothing
+        if: steps.restore.outputs.cache-matched-key == ''
+        run: echo "::warning::the forecast's cache restore found no carry; this run draws the newest model run from nothing, and R2 keeps its forecast, wind and cloud until then (SeaWise B-346)"
+
+      - name: Keep only the forecast's layers
+        continue-on-error: true
+        run: python -I -S layers.py --dir public --keep forecast
+
+      - name: Render forecast frames when NOMADS has a newer run
+        id: forecast
+        # The decision is gate.py's (radar build 7, item 11a; B-263): a newer
+        # complete run, a short published set, a changed layout or colour
+        # rule renders; the same run whole skips; NOMADS down skips. Until
+        # build 7 the gate here re-rendered whenever the published run was
+        # over 90 minutes old, which the newest complete run always is, so
+        # three ticks in four redrew the run already live.
+        #
+        # gate.py writes the run it chose to hrrr-run.txt (this step) and to
+        # GITHUB_ENV (the wind and cloud steps), so all three come from one run.
+        run: |
+          if python gate.py --manifest public/manifest.json --run-file hrrr-run.txt
+          then
+            HRRR_RUN="$(cat hrrr-run.txt 2>/dev/null)" python render.py --out public
+            # Announced rather than inferred. The step succeeds either way —
+            # it is an if/then/else in shell — so `outcome == success` is true
+            # even when nothing was rendered, and gating wind on that would
+            # have pulled 35 MB every ten minutes to republish identical files.
+            echo "rendered=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "forecast manifest is current; skipping"
+            echo "rendered=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The forecast's regional tier (radar build 7, item 11) renders in a
+      # workflow of its own, started here with the run this job rendered, so
+      # both come from one run and the tier lands minutes after the forecast.
+      - name: Start the regional tier's workflow for the same run
+        if: steps.forecast.outputs.rendered == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.ref_name }}
+        run: gh workflow run forecast-regional.yml --ref "$REF" -f run="$(cat hrrr-run.txt)"
+
+      # Wind vectors, only when the forecast frames were re-rendered — both
+      # come from the same HRRR run, so re-pulling wind on a tick that skipped
+      # the forecast would download 35 MB to republish identical files.
+      #
+      # continue-on-error for the same reason as lightning: wind is one layer,
+      # the radar frames are the screen.
+      - name: Render wind vectors with the forecast
+        if: steps.forecast.outputs.rendered == 'true'
+        continue-on-error: true
+        run: python wind.py --out public/wind
+
+      # Cloud cover, on the same gate and for the same reason as wind: it
+      # comes from the run the forecast frames came from.
+      - name: Render cloud cover with the forecast
+        if: steps.forecast.outputs.rendered == 'true'
+        continue-on-error: true
+        run: python cloud.py --out public/cloud
+
+      # The far tier (SeaWise D-447: the twelve-hour view's leads f09:15 to f15, and
+      # wind and cloud f07 to f15) renders in a workflow of its own,
+      # forecast-far.yml. Its last files (f15) land 7 to 12 minutes after f09,
+      # this job's last lead, so it is started by a check on every tick, not
+      # with this job's render: does R2's far manifest need drawing by
+      # gate.decide's own test, and (asked only then) has NOMADS the near run's
+      # f15 (far_gate.py)? forecast-far.yml asks again at its start. The check
+      # holds no token; the dispatch step holds it and runs no Python. Each is
+      # bounded at two minutes and continue-on-error, so a failed or slow check
+      # starts nothing and holds this job back two minutes at most (seconds on
+      # a normal tick); the measured radar waits for neither (B-413).
+      - name: Ask whether the far tier needs drawing
+        id: far
+        continue-on-error: true
+        timeout-minutes: 2
+        run: python far_gate.py --near-manifest public/manifest.json
+
+      - name: Start the far tier's workflow for the near tier's run
+        if: steps.far.outputs.draw == 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.ref_name }}
+          RUN: ${{ steps.far.outputs.run }}
+        run: gh workflow run forecast-far.yml --ref "$REF" -f run="$RUN"
+
+      # A forecast name's stamp is its publication (render.py `_PUB`), and the gate
+      # publishes about once an hour, so a window of 60 removed the previous set in
+      # the very run that replaced it (the build reader, 2026-10-13). 135 is one
+      # publication interval at its longest seen (75 minutes) plus the hour a phone
+      # may still hold the previous manifest.
+      #
+      # Cloud and wind (B-282): their names carry the publication's stamp too, and
+      # their sets are kept 135 minutes from when the next set replaced them, not
+      # from their own stamp, so a long gap between publishes never deletes the set
+      # just replaced. The names from before B-282 carried no stamp; they are kept
+      # until the first stamped set has been standing 135 minutes, then go.
+      #
+      # The radar's own forecast frames, the same from replacement (B-293): timed
+      # from their own stamp, a gap of 135 minutes or more between forecast
+      # publishes deleted the set just replaced in the run that replaced it. A
+      # render that fails part-way leaves no newer set to be timed from: this job
+      # stops there and its carry step does not run.
+      - name: Prune forecast frames the timeline can no longer reach, an hour after they are replaced
+        run: |
+          python prune.py --dir public --keep-newer-than 135 --from-replacement
+          python prune.py --dir public/cloud --keep-newer-than 135 --from-replacement --unstamped-as-old-as-stamped
+          python prune.py --dir public/wind --keep-newer-than 135 --from-replacement --unstamped-as-old-as-stamped
+
+      - name: Carry the forecast to the next run
+        uses: actions/cache/save@v6
+        with:
+          path: public
+          key: helmcast-forecast-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # actions/cache/save only warns when a save fails (B-331). The next run
+      # would then restore the carry before this one, find this run's forecast
+      # missing and draw it again: a slower tick, never an older forecast on R2
+      # (publish_r2.py never takes R2 back to an older state, and keeps every set
+      # a phone may hold by its own listing). So the carry is looked up by its
+      # exact key and saved once more when it is not there; when neither landed
+      # and this run drew a new forecast, the summary says so. A check that
+      # cannot ask GitHub counts as landed, and both checks are
+      # continue-on-error. The checks hold the job's write token, so Python runs
+      # isolated (-I) and without site (-S): no installed package's .pth file
+      # runs beside it (the promise-check reader's N4). carry_check.py needs the
+      # standard library alone.
+      - name: Check the carry landed
+        id: carried
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I -S carry_check.py --repo "${{ github.repository }}" --key "helmcast-forecast-${{ github.run_id }}-${{ github.run_attempt }}"
+
+      - name: Carry the forecast again, the first carry not found
+        if: steps.carried.outputs.found == 'false'
+        uses: actions/cache/save@v6
+        with:
+          path: public
+          key: helmcast-forecast-${{ github.run_id }}-${{ github.run_attempt }}-again
+
+      - name: Check the second carry landed
+        id: carried-again
+        if: steps.carried.outputs.found == 'false'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I -S carry_check.py --repo "${{ github.repository }}" --key "helmcast-forecast-${{ github.run_id }}-${{ github.run_attempt }}-again"
+
+      - name: Say so when no carry holds the new forecast
+        if: steps.carried-again.outputs.found == 'false' && steps.forecast.outputs.rendered == 'true'
+        run: echo "::warning::Neither carry of this run's new forecast landed; R2 gets it now, and the next run draws it again (SeaWise B-331)"
+
+      - name: Hand the forecast to the R2 copy
+        uses: actions/upload-artifact@v7
+        with:
+          name: forecast-site
+          path: public
+          retention-days: 1
+          if-no-files-found: error
+
+  # The forecast copied into Cloudflare R2 (SeaWise D-199), in a job of its own
+  # that holds the write keys and no GitHub token past contents: read. A failure
+  # leaves the run green with an error line, and the next run publishes again.
+  # publish_r2.py's order, its never-back-in-time rule (B-331), its held layers
+  # (B-346) and its throttled deletes (B-332) as in radar.yml; `--layers
+  # forecast`: only the root's forecast, wind/ and cloud/, never radar.yml's
+  # keys or the tiers' (layers.py, B-413).
+  r2-forecast:
+    needs: forecast
+    if: ${{ !cancelled() && needs.forecast.result == 'success' }}
+    runs-on: ubuntu-24.04
+    # Short: the next forecast run waits for this one (publish_r2.py, top). The
+    # measured radar does not.
+    timeout-minutes: 4
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-r2.txt
+
+      - name: Install
+        run: pip install -r requirements-r2.txt
+
+      - name: Unit tests for the R2 publisher
+        run: python -m unittest test_publish_r2 test_layers
+
+      - name: Take the forecast
+        uses: actions/download-artifact@v8
+        with:
+          name: forecast-site
+          path: site
+
+      - name: Publish the forecast to R2
+        # The write keys reach this step alone, not checkout, pip or the tests.
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: python publish_r2.py --dir site --layers forecast

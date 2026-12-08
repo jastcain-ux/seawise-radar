@@ -816,5 +816,275 @@ class FarTierTests(unittest.TestCase):
             self.assertEqual(p.KEEP_RULES[layer], (135, True, False), layer)
 
 
+
+# ---- Two workflows, one bucket (SeaWise B-413, D-451) ----
+
+SPLIT_NOW = datetime.datetime(2026, 12, 8, 15, 0, tzinfo=datetime.timezone.utc)
+
+
+def stamped(prefix, stems, stamp):
+    """A set of pictures named by publication stamp, as render.py, wind.py and cloud.py name them."""
+    return {f"{prefix}{stem}-{stamp}.png": f"{prefix}{stem}{stamp}".encode() for stem in stems}
+
+
+def r2_before_the_split():
+    """R2 at 15:00Z as the one workflow and the two tiers left it: every layer, with sets past their keep."""
+    b = {}
+    # The near forecast, in the root: the set live since 14:10, the two before it, and 10:10's, replaced at 11:10
+    # (230 minutes ago, past its 135): only the forecast's own publish may take it.
+    for stamp in ("20261208T1010Z", "20261208T1110Z", "20261208T1310Z", "20261208T1410Z"):
+        b.update(stamped("", ("gulf-east-refc-0015", "national-refc-0015"), stamp))
+    b["manifest.json"] = manifest("2026-12-08T14:10:00Z", ["gulf-east-refc-0015-20261208T1410Z.png",
+                                                            "national-refc-0015-20261208T1410Z.png"])
+    for layer, stem in (("wind/", "national-wind-0060"), ("cloud/", "national-cloud-0060")):
+        for stamp in ("20261208T1010Z", "20261208T1110Z", "20261208T1410Z"):
+            b.update(stamped(layer, (stem,), stamp))
+        b[layer + "manifest.json"] = manifest("2026-12-08T14:12:00Z", [f"{stem}-20261208T1410Z.png"])
+    # The measured half: a frame past the 180 minutes, the window, a nowcast past its 70, lightning.
+    b["observed/gulf-east-20261208T1100Z-r1.png"] = b"measured 11:00"
+    b["observed/gulf-east-20261208T1440Z-r1.png"] = b"measured 14:40"
+    b["observed/gulf-east-coverage-abc.png"] = b"where no radar sees"
+    b["observed/manifest.json"] = manifest("2026-12-08T14:45:00Z", ["gulf-east-20261208T1440Z-r1.png"],
+                                           coverage={"frames": [{"image": "gulf-east-coverage-abc.png"}]})
+    b["nowcast/gulf-east-20261208T1300Z.png"] = b"nowcast 13:00"
+    b["nowcast/gulf-east-20261208T1445Z.png"] = b"nowcast 14:45"
+    b["nowcast/manifest.json"] = manifest("2026-12-08T14:47:00Z", ["gulf-east-20261208T1445Z.png"])
+    b["lightning/index.json"] = json.dumps({"generatedAt": "2026-12-08T14:45:00Z", "cells": ["a"]}).encode()
+    b["lightning/a.json"] = b"[]"
+    # The tiers, each under its own prefix, each with a set past its keep.
+    for prefix, stem in (("forecast-regional/", "region-098-21-refc-0015"), ("forecast-far/", "gulf-east-refc-0555"),
+                         ("forecast-far/wind/", "national-wind-0420")):
+        for stamp in ("20261208T1010Z", "20261208T1110Z", "20261208T1410Z"):
+            b.update(stamped(prefix, (stem,), stamp))
+        b[prefix + "manifest.json"] = manifest("2026-12-08T14:20:00Z", [f"{stem}-20261208T1410Z.png"])
+    return b
+
+
+def measured_site(extra=None):
+    """radar.yml's site at 15:05Z: a new frame and manifest, lightning, the carried nowcast."""
+    files = {
+        "observed/gulf-east-20261208T1440Z-r1.png": b"measured 14:40",
+        "observed/gulf-east-20261208T1500Z-r1.png": b"measured 15:00",
+        "observed/gulf-east-coverage-abc.png": b"where no radar sees",
+        "observed/manifest.json": manifest("2026-12-08T15:05:00Z", ["gulf-east-20261208T1440Z-r1.png",
+                                                                     "gulf-east-20261208T1500Z-r1.png"],
+                                           coverage={"frames": [{"image": "gulf-east-coverage-abc.png"}]}),
+        "nowcast/gulf-east-20261208T1445Z.png": b"nowcast 14:45",
+        "nowcast/manifest.json": manifest("2026-12-08T14:47:00Z", ["gulf-east-20261208T1445Z.png"]),
+        "lightning/index.json": json.dumps({"generatedAt": "2026-12-08T15:05:00Z", "cells": ["a"]}).encode(),
+        "lightning/a.json": b"[1]",
+    }
+    files.update(extra or {})
+    return files
+
+
+def forecast_site(extra=None):
+    """forecast.yml's site at 15:05Z: the 15:05 set drawn beside the carried 14:10 one, wind and cloud the same."""
+    files = {}
+    for stamp in ("20261208T1410Z", "20261208T1505Z"):
+        files.update(stamped("", ("gulf-east-refc-0015", "national-refc-0015"), stamp))
+    files["manifest.json"] = manifest("2026-12-08T15:05:00Z", ["gulf-east-refc-0015-20261208T1505Z.png",
+                                                                "national-refc-0015-20261208T1505Z.png"])
+    for layer, stem in (("wind/", "national-wind-0060"), ("cloud/", "national-cloud-0060")):
+        for stamp in ("20261208T1410Z", "20261208T1505Z"):
+            files.update(stamped(layer, (stem,), stamp))
+        files[layer + "manifest.json"] = manifest("2026-12-08T15:06:00Z", [f"{stem}-20261208T1505Z.png"])
+    files.update(extra or {})
+    return files
+
+
+# What each publish must never touch, folder by folder, one exclusion each (the far tier's lesson: one missing
+# exclusion takes a whole layer every tick).
+NOT_MEASURED = ("", "wind/", "cloud/", "forecast-regional/", "forecast-far/")
+NOT_FORECAST = ("observed/", "lightning/", "nowcast/", "forecast-regional/", "forecast-far/")
+
+
+def under(objects, folder):
+    """The keys in `folder` (its top folder; "" for the site's root files) with their bytes."""
+    return {k: v for k, v in objects.items() if (k.split("/", 1)[0] + "/" if "/" in k else "") == folder}
+
+
+class OwnersOfOneBucket(unittest.TestCase):
+    """radar.yml and forecast.yml publish to one bucket: each lists, puts, deletes and checks only its own keys."""
+
+    def publish(self, bucket, files, owner, minutes_after=5, log=None):
+        lines = [] if log is None else log
+        code = p.publish(bucket, "b", site(files), log=lines.append, owner=owner,
+                         now=SPLIT_NOW + datetime.timedelta(minutes=minutes_after))
+        return code, lines
+
+    def test_the_measured_publish_never_touches_or_warns_of_a_folder_it_does_not_own(self):
+        before = r2_before_the_split()
+        bucket = FakeBucket(before)
+        code, lines = self.publish(bucket, measured_site(), "measured")
+        self.assertEqual(code, 0, lines)
+        for folder in NOT_MEASURED:
+            with self.subTest(folder=folder or "the root"):
+                self.assertEqual(under(bucket.objects, folder), under(before, folder))
+                touched = [c for c in bucket.calls if (c[1].split("/", 1)[0] + "/" if "/" in c[1] else "") == folder]
+                self.assertEqual(touched, [])
+        self.assertFalse(any("B-346" in l for l in lines), "no folder of another workflow's is a layer it lacks")
+
+    def test_the_forecast_publish_never_touches_or_warns_of_a_folder_it_does_not_own(self):
+        before = r2_before_the_split()
+        bucket = FakeBucket(before)
+        code, lines = self.publish(bucket, forecast_site(), "forecast")
+        self.assertEqual(code, 0, lines)
+        for folder in NOT_FORECAST:
+            with self.subTest(folder=folder):
+                self.assertEqual(under(bucket.objects, folder), under(before, folder))
+        self.assertFalse(any("B-346" in l for l in lines))
+
+    def test_each_publish_still_puts_and_prunes_every_folder_it_owns(self):
+        bucket = FakeBucket(r2_before_the_split())
+        self.assertEqual(self.publish(bucket, measured_site(), "measured")[0], 0)
+        self.assertEqual(bucket.objects["observed/gulf-east-20261208T1500Z-r1.png"], b"measured 15:00")
+        self.assertIn(b"15:05", bucket.objects["observed/manifest.json"])
+        self.assertIn(b"15:05", bucket.objects["lightning/index.json"])
+        self.assertEqual(bucket.objects["lightning/a.json"], b"[1]")
+        for gone in ("observed/gulf-east-20261208T1100Z-r1.png", "nowcast/gulf-east-20261208T1300Z.png"):
+            self.assertNotIn(gone, bucket.objects, f"{gone}: past its keep, the measured publish's own to delete")
+        self.assertIn("observed/gulf-east-coverage-abc.png", bucket.objects, "the mask it names stays")
+        self.assertEqual(self.publish(bucket, forecast_site(), "forecast", 6)[0], 0)
+        self.assertIn(b"15:05", bucket.objects["manifest.json"])
+        for layer in ("wind/", "cloud/"):
+            self.assertIn(b"15:06", bucket.objects[layer + "manifest.json"], layer)
+        for gone in ("gulf-east-refc-0015-20261208T1010Z.png", "wind/national-wind-0060-20261208T1010Z.png",
+                     "cloud/national-cloud-0060-20261208T1010Z.png"):
+            self.assertNotIn(gone, bucket.objects, f"{gone}: replaced 230 minutes ago, the forecast's own to delete")
+        for kept in ("gulf-east-refc-0015-20261208T1110Z.png", "gulf-east-refc-0015-20261208T1410Z.png",
+                     "wind/national-wind-0060-20261208T1410Z.png"):
+            self.assertIn(kept, bucket.objects, f"{kept}: a phone may still hold the manifest naming it")
+
+    def test_a_stale_copy_of_another_owners_layer_in_a_site_is_never_published(self):
+        # The carried folder's tidy (layers.py) failed, so each site still holds the old carry's other half, older
+        # than R2's. Neither publish puts it: an older manifest put back would take a phone back in time.
+        old_forecast = {"manifest.json": manifest("2026-12-08T13:10:00Z", ["gulf-east-refc-0015-20261208T1310Z.png"]),
+                        "wind/manifest.json": manifest("2026-12-08T13:12:00Z", ["national-wind-0060-20261208T1310Z.png"])}
+        old_measured = {"observed/manifest.json": manifest("2026-12-08T13:00:00Z", ["gulf-east-20261208T1250Z-r1.png"]),
+                        "observed/gulf-east-20261208T1250Z-r1.png": b"measured 12:50",
+                        "nowcast/manifest.json": manifest("2026-12-08T13:02:00Z", [])}
+        before = r2_before_the_split()
+        bucket = FakeBucket(before)
+        code, lines = self.publish(bucket, measured_site(old_forecast), "measured")
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(bucket.objects["manifest.json"], before["manifest.json"])
+        self.assertEqual(bucket.objects["wind/manifest.json"], before["wind/manifest.json"])
+        self.assertTrue(any("::warning::" in l and "does not own" in l and "B-413" in l for l in lines), lines)
+        code, lines = self.publish(bucket, forecast_site(old_measured), "forecast", 6)
+        self.assertEqual(code, 0, lines)
+        self.assertIn(b"15:05", bucket.objects["observed/manifest.json"], "the measured publish's 15:05 stands")
+        self.assertNotIn("observed/gulf-east-20261208T1250Z-r1.png", bucket.objects)
+        self.assertTrue(any("does not own" in l for l in lines), lines)
+
+    def test_a_forecast_site_without_its_manifest_publishes_nothing(self):
+        bucket = FakeBucket(r2_before_the_split())
+        before = dict(bucket.objects)
+        files = {k: v for k, v in forecast_site().items() if k != "manifest.json"}
+        code, lines = self.publish(bucket, files, "forecast")
+        self.assertEqual(code, 1)
+        self.assertEqual(bucket.objects, before)
+        self.assertTrue(any("lacks manifest.json" in l for l in lines), lines)
+
+    def test_a_forecast_site_lacking_wind_holds_r2s_wind_as_it_is(self):
+        # NOMADS gave no wind since an empty restore (B-346): the forecast publish holds R2's wind, deletes none of it.
+        before = r2_before_the_split()
+        bucket = FakeBucket(before)
+        files = {k: v for k, v in forecast_site().items() if not k.startswith("wind/")}
+        code, lines = self.publish(bucket, files, "forecast")
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(under(bucket.objects, "wind/"), under(before, "wind/"))
+        self.assertTrue(any("wind/manifest.json" in l and "B-346" in l for l in lines), lines)
+
+    def test_publishes_at_the_same_moment_each_leave_the_others_half_whole(self):
+        # The two workflows run side by side: one lists the bucket between the other's frames and its manifest.
+        class Interleaved(FakeBucket):
+            def __init__(self, objects, owner, other):
+                super().__init__(objects)
+                self.owner, self.other, self.done, self.started = owner, other, None, False
+                self.once = threading.Lock()
+
+            def put_object(self, Bucket, Key, Body, ContentType, CacheControl):
+                pointer = Key.rsplit("/", 1)[-1] in ("manifest.json", "index.json")
+                with self.once:
+                    go = pointer and not self.started
+                    self.started = self.started or go
+                if go:
+                    # This publish's frames are up and its first pointer not yet: the other publish runs whole now
+                    # (once: its own pointer puts pass straight through).
+                    files, owner = self.other
+                    lines = []
+                    self.done = (p.publish(self, "b", site(files), log=lines.append, owner=owner,
+                                           now=SPLIT_NOW + datetime.timedelta(minutes=5)), lines)
+                super().put_object(Bucket, Key, Body, ContentType, CacheControl)
+
+        for first, second in ((("forecast", forecast_site()), ("measured", measured_site())),
+                              (("measured", measured_site()), ("forecast", forecast_site()))):
+            with self.subTest(first=first[0]):
+                bucket = Interleaved(r2_before_the_split(), first[0], (second[1], second[0]))
+                lines = []
+                code = p.publish(bucket, "b", site(first[1]), log=lines.append, owner=first[0],
+                                 now=SPLIT_NOW + datetime.timedelta(minutes=5))
+                self.assertIsNotNone(bucket.done, "the second publish ran in the middle of the first")
+                self.assertEqual(code, 0, lines)
+                self.assertEqual(bucket.done[0], 0, bucket.done[1])
+                for files in (forecast_site(), measured_site()):
+                    named = [k for k in files if k.endswith(("manifest.json", "index.json"))]
+                    for key in named:
+                        self.assertEqual(bucket.objects[key], files[key], key)
+                    for key in files:
+                        self.assertIn(key, bucket.objects, key)
+
+    def test_the_first_runs_after_the_split_lose_nothing_and_warn_of_nothing(self):
+        # R2 as the one workflow left it; each workflow's first site is the old carry's own half (layers.keep_only),
+        # with this tick's new frames. Nothing either owner holds leaves early, nothing of the tiers' is touched.
+        before = r2_before_the_split()
+        bucket = FakeBucket(before)
+        for owner, files, minutes in (("measured", measured_site(), 5), ("forecast", forecast_site(), 6),
+                                      ("measured", measured_site(), 20)):
+            code, lines = self.publish(bucket, files, owner, minutes)
+            self.assertEqual(code, 0, (owner, lines))
+            self.assertFalse(any("::warning::" in l or "::error::" in l for l in lines), (owner, lines))
+        for folder in ("forecast-regional/", "forecast-far/"):
+            self.assertEqual(under(bucket.objects, folder), under(before, folder), folder)
+
+    def test_an_owner_is_a_main_publish_in_the_sites_root_only(self):
+        bucket = FakeBucket(r2_before_the_split())
+        with self.assertRaises(ValueError):
+            p.publish(bucket, "b", site(measured_site()), log=quiet, owner="everything")
+        with self.assertRaises(ValueError):
+            p.publish(bucket, "b", site(measured_site()), log=quiet, owner="measured", prefix="forecast-far/")
+        self.assertEqual(bucket.calls, [])
+
+
+class LayersOptionTests(unittest.TestCase):
+    """`--layers`, the main workflows' way to say whose keys a publish touches (SeaWise B-413)."""
+
+    def test_the_option_names_an_owner_and_none_by_default(self):
+        self.assertEqual(p.arguments(["--dir", "site", "--layers", "measured"]).layers, "measured")
+        self.assertEqual(p.arguments(["--dir", "site", "--layers", "forecast"]).layers, "forecast")
+        self.assertIsNone(p.arguments(["--dir", "site"]).layers)
+
+    def test_an_unknown_owner_or_one_with_a_prefix_is_refused(self):
+        for argv in (["--dir", "site", "--layers", "full"],
+                     ["--dir", "site", "--layers", "forecast", "--prefix", "forecast-far/"]):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                p.arguments(argv)
+
+    def test_main_hands_the_owner_to_the_publish(self):
+        seen = {}
+
+        def fake_publish(client, bucket, root, workers, **kwargs):
+            seen.update(kwargs)
+            return 0
+
+        env = {"R2_ENDPOINT": "https://x", "R2_ACCESS_KEY_ID": "id", "R2_SECRET_ACCESS_KEY": "secret"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(p, "client_from_env", return_value=object()), \
+                mock.patch.object(p, "publish", side_effect=fake_publish):
+            self.assertEqual(p.main(["--dir", "site", "--layers", "measured"]), 0)
+        self.assertEqual(seen["owner"], "measured")
+        self.assertEqual(seen["prefix"], "")
+
+
 if __name__ == "__main__":
     unittest.main()

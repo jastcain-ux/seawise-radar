@@ -48,7 +48,7 @@ class SilentSatellitesTests(unittest.TestCase):
         out = os.path.join(tempfile.mkdtemp(), "lightning")
         printed = self.run_main(out)
         self.assertFalse(os.path.exists(os.path.join(out, "index.json")),
-                         "no index: R2 holds its own lightning and Pages deploys no site without one")
+                         "no index: R2 holds its own lightning")
         self.assertEqual([n for n in os.listdir(out) if n.endswith(".json")] if os.path.isdir(out) else [], [])
         self.assertIn("::error::lightning:", printed)
         self.assertIn("B-346", printed)

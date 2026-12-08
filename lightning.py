@@ -192,8 +192,8 @@ def main():
     # until batch 13 such a run stamped empty cells now, and since B-346 R2
     # takes a site whose measured stage regrows from nothing, so those empty
     # cells would have gone over real strikes. With no index here the hosts
-    # keep the lightning they hold (R2 holds a layer the site lacks; Pages
-    # deploys no site that lacks one), and a phone ages it by its own stamp.
+    # keep the lightning they hold (R2 holds a layer the site lacks), and a
+    # phone ages it by its own stamp.
     # "Looked" means at least one satellite delivered files this run. The stamp
     # advances on that alone: the two satellites do not see the same water,
     # but a stale rule that hid live strikes from the working one thirty

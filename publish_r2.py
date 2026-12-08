@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""Copy the published site into Cloudflare R2, behind radar.seawiseweather.com (SeaWise D-199).
+"""Publish a workflow's layers into Cloudflare R2, behind radar.seawiseweather.com (SeaWise D-199).
 
-GitHub Pages stays the app's host until every build that reads it has lapsed;
-this publishes the same files to R2 beside it, in jobs of its own that no
-deploy waits for.
+R2 is the radar's one host since GitHub Pages was retired (D-451): every App Store build since 1.0 (13) and every
+Android build reads it. Two workflows publish to the same bucket since B-413's fix: `radar.yml` the measured frames,
+lightning and the nowcast, `forecast.yml` the near forecast, wind and cloud. Each passes `--layers` with its own name
+and touches only the keys it owns (`layers.py`): its listing, its puts, its deletes and its closing check see nothing
+else, and a file of another owner's in its site is never published (a warning says so). The regional and far tiers
+publish under `--prefix` (below) and touch nothing else.
 
-**It must stay short.** The workflow runs one run at a time, so however long
-these jobs take, the next run's Pages deploys wait that long, and a measured
-frame past 30 minutes is one the app throws away. So every call has a short
-timeout and one retry, the whole publish has a deadline (DEADLINE_S), and the
-jobs a timeout of their own. A slow or down R2 costs a run about a minute or
-two, never the radar on Pages. (The far tier's workflow, `forecast-far.yml`,
-has a concurrency group of its own that nothing waits on, and each of its runs
-puts its whole set under new names, so a short deadline there could only stop
-it ever landing on a slow R2: it passes `--deadline 600`, SeaWise D-449.)
+**It must stay short.** Each workflow runs one run at a time, so however long these jobs take, its next run waits
+that long; for `radar.yml` that is the next measured frame, and a measured frame past 30 minutes is one the app
+throws away. So every call has a short timeout and one retry, the whole publish has a deadline (DEADLINE_S), and the
+jobs a timeout of their own. A slow or down R2 costs a run about a minute or two. (The far tier's workflow,
+`forecast-far.yml`, has a concurrency group of its own that nothing waits on, and each of its runs puts its whole set
+under new names, so a short deadline there could only stop it ever landing on a slow R2: it passes `--deadline 600`,
+SeaWise D-449.)
 
 The order is the point (the R2 plan's BLOCKER). A manifest names the frames the
 app will ask for, and Cloudflare holds a 404 at the edge for minutes, so a
@@ -46,7 +47,7 @@ loading. So, layer by layer (each directory with a pointer of its own):
     (by its own `generatedAt`), that layer is left exactly as R2 has it: nothing
     put, nothing deleted there. A later publish with a newer render moves it on.
   - **A delete never takes what the prune would keep.** The prune's own keep
-    rule (`KEEP_RULES`, the workflow's prune lines; test_workflow pins the two
+    rule (`KEEP_RULES`, the workflows' prune lines; test_workflow pins the two
     together) is judged again on R2's own listing, with what R2's manifest names
     kept for this publish too. So a set the site never had, because its cache
     lost it, is kept on R2 for the same 135 minutes from its replacement as a
@@ -54,18 +55,15 @@ loading. So, layer by layer (each directory with a pointer of its own):
 
   - **A layer the site lacks is held (SeaWise B-346).** Where R2 holds a
     layer's pointer and the site does not, that layer is left exactly as R2
-    has it. No step deletes a layer's folder, so a run that restored a whole
-    site's carry has every layer; one is missing only while a site regrows
-    from an empty restore (the cache down or evicted): the measured stage has
-    no forecast, cloud, wind or nowcast yet, a forecast job could not draw
-    them, and the runs after restore those partial carries until a render
-    fills them (the build reader's S2). Until batch 13 that layer went, as Pages dropped it, and a guard
-    refused any site under half the bucket's files, which held all of R2,
-    measured frames included, for about an hour while the carry regrew. The
-    keep rule above makes a smaller site safe, so that guard is gone: R2 gets
-    the measured frames at once, and keeps its last forecast, cloud, wind and
-    nowcast until the site has its own. Pages keeps its last whole site the
-    same way (site_check.py).
+    has it. No step deletes a layer's folder of its own owner's, so a run that
+    restored a whole carry has every layer it owns; one is missing only while a
+    site regrows from an empty restore (the cache down or evicted): the
+    measured stage has no nowcast yet, or a forecast job could not draw cloud or
+    wind, and the runs after restore those partial carries until a render fills
+    them (the build reader's S2). Until batch 13 that layer went, as Pages dropped
+    it, and a guard refused any site under half the bucket's files, which held all
+    of R2, measured frames included, for about an hour while the carry regrew. The
+    keep rule above makes a smaller site safe, so that guard is gone.
 
 A directory with no keep rule (`lightning/`) deletes as before, while the site
 holds its pointer.
@@ -85,19 +83,16 @@ extra key nobody meant to keep.
 **Prefixes (SeaWise radar build 7, item 11).** The forecast's regional tier is
 rendered by a workflow of its own and published under `forecast-regional/`:
 `--prefix forecast-regional/` lists, puts, deletes and checks that part of the
-bucket alone (its required pointer is its own `manifest.json`), and the main
-workflow's publishes pass `--ignore-prefix forecast-regional/` so they never
-delete it or count it as extra.
+bucket alone (its required pointer is its own `manifest.json`). The far tier
+(SeaWise D-447, `forecast-far.yml`) is published the same way under
+`forecast-far/`, its four layers (the close cells and national frame,
+`regional/`, `wind/`, `cloud/`) each a directory with a pointer and a keep rule.
+Neither main publish owns those folders (`layers.TIERS`), so neither touches or
+warns of them. (Until B-413's fix the one main workflow published every folder
+but these, passing `--ignore-prefix` for each; that option stays, unused by the
+workflows.)
 
-The far tier (SeaWise D-447, `forecast-far.yml`) is published the same way under
-`forecast-far/`, its four layers (the close cells and national frame, `regional/`,
-`wind/`, `cloud/`) each a directory with a pointer and a keep rule, and the main
-publishes pass `--ignore-prefix forecast-far/` too. Without that line a main
-publish would see the far tier as layers its site lacks: since B-346 it holds
-them as R2 has them, but warns of them every tick, and before B-346 it would
-have deleted them; test_workflow pins the line on all three publishes.
-
-The main publishes still list the whole bucket and drop the ignored keys
+The main publishes still list the whole bucket and drop the keys they do not own
 afterwards, the regional and far tiers' included: with the far tier about
 seven more list requests each time a publish lists (twice), a second or two in
 all, by the re-check reader's estimate. A folder-by-folder
@@ -117,6 +112,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+import layers
 from prune import named_by, to_remove
 
 # Pointers are read every minute; frames are named by time or carry the run's version.
@@ -134,6 +130,15 @@ DEADLINE_S = 120
 # refused a site under half the bucket's files (GUARD_FROM, 100 files and up): together they held all of R2 for
 # about an hour after a cache loss, the newest measured frames included.
 REQUIRED = ("observed/manifest.json",)
+
+# The same for each owner's publish (`--layers`, SeaWise B-413): the measured site is no site without its measured
+# manifest, as above; the forecast's is none without the radar forecast's own `manifest.json` (its render writes it
+# last, and a render that fails stops the job before anything is published). Its cloud and wind may be missing while
+# a forecast site regrows from an empty restore, and are then held as R2 has them (B-346).
+REQUIRED_BY_OWNER = {
+    "measured": ("observed/manifest.json",),
+    "forecast": ("manifest.json",),
+}
 
 # The prune's keep rule for each directory, as the workflows run prune.py there:
 # (--keep-newer-than, --from-replacement, --unstamped-as-old-as-stamped). One
@@ -432,18 +437,42 @@ def run_all(action, client, bucket, root, keys, workers, deadline, what, prefix=
             raise
 
 
+def mine(keys, owner):
+    """The keys `owner`'s publish may touch (`layers.owns`), as a dict when given one; all of them with no owner."""
+    if owner is None:
+        return keys
+    if isinstance(keys, dict):
+        return {k: v for k, v in keys.items() if layers.owns(owner, k)}
+    return [k for k in keys if layers.owns(owner, k)]
+
+
 def publish(client, bucket, root, workers=16, log=print, deadline_s=DEADLINE_S, prefix="", ignore=(),
-            now=None, sleep=time.sleep, delete_workers=DELETE_WORKERS):
+            now=None, sleep=time.sleep, delete_workers=DELETE_WORKERS, owner=None):
     """Publish root to the bucket in the safe order, then check it. Returns 0 or 1.
 
     With `prefix`, root is published under it and only that part of the bucket
     is read, deleted or checked; with `ignore`, keys under those prefixes are
-    left alone (another workflow's). `now` is the keep rule's clock (UTC).
+    left alone (another workflow's). With `owner` ("measured" or "forecast",
+    SeaWise B-413), only the keys `layers.py` gives that owner are published,
+    listed, deleted or checked: a file of another owner's in root is left out,
+    and said. `now` is the keep rule's clock (UTC).
     """
+    if owner is not None and (prefix or owner not in layers.OWNERS):
+        raise ValueError(f"no such owner's publish: {owner!r}{' under a prefix' if prefix else ''}")
     deadline = time.monotonic() + deadline_s
     local = {prefix + k: v for k, v in local_files(root).items()}
-    remote = remote_files(client, bucket, prefix, ignore)
-    required = tuple(prefix + "manifest.json" for _ in [0]) if prefix else REQUIRED
+    foreign = sorted(set(local) - set(mine(local, owner)))
+    if foreign:
+        log(f"::warning::R2: this site holds {len(foreign)} files of layers the {owner} publish does not own "
+            f"(first {foreign[:3]}); left out, never published from here (SeaWise B-413)")
+    local = mine(local, owner)
+    remote = mine(remote_files(client, bucket, prefix, ignore), owner)
+    if prefix:
+        required = (prefix + "manifest.json",)
+    elif owner is not None:
+        required = REQUIRED_BY_OWNER[owner]
+    else:
+        required = REQUIRED
     reason = check_site(local, required)
     if reason:
         log(f"::error::R2: refusing to publish {root}: {reason}; nothing changed")
@@ -454,7 +483,7 @@ def publish(client, bucket, root, workers=16, log=print, deadline_s=DEADLINE_S, 
     frames = [k for k in frames if directory_of(k) not in held]
     pointers = [k for k in pointers if directory_of(k) not in held]
     deletes = [k for k in deletes if k not in kept]
-    where = f" under {prefix}" if prefix else ""
+    where = f" under {prefix}" if prefix else (f", the {owner} layers" if owner else "")
     log(f"R2{where}: {len(local)} files here, {len(remote)} in the bucket; "
         f"{len(frames)} frames and {len(pointers)} pointers to put, {len(deletes)} to delete"
         + (f" ({len(kept)} the site lacks kept on R2)" if kept else ""))
@@ -465,7 +494,7 @@ def publish(client, bucket, root, workers=16, log=print, deadline_s=DEADLINE_S, 
         log(f"::warning::R2: {len(late)} of {len(deletes)} deletes left for the next run, R2 throttling them or "
             f"the deadline reached (first {late[:3]}); every file this run publishes had landed (SeaWise B-332)")
 
-    after = remote_files(client, bucket, prefix, ignore)
+    after = mine(remote_files(client, bucket, prefix, ignore), owner)
     wrong = sorted(k for k in local if directory_of(k) not in held and after.get(k) != local[k])
     meant = kept | set(late)
     extra = sorted(k for k in after if k not in local and k not in meant)
@@ -532,9 +561,14 @@ def arguments(argv=None):
     ap.add_argument("--prefix", default="", help="publish under this key prefix and touch only it (ends in /)")
     ap.add_argument("--ignore-prefix", action="append", default=[], metavar="PREFIX",
                     help="leave keys under this prefix alone (another workflow's); may repeat")
+    ap.add_argument("--layers", choices=sorted(layers.OWNERS), default=None,
+                    help="publish only the keys this workflow owns (layers.py): radar.yml's 'measured', "
+                         "forecast.yml's 'forecast' (SeaWise B-413)")
     args = ap.parse_args(argv)
     if args.prefix and not args.prefix.endswith("/"):
         args.prefix += "/"
+    if args.layers and args.prefix:
+        ap.error("--layers is a main workflow's publish, in the site's root; --prefix is a tier's")
     return args
 
 
@@ -547,7 +581,7 @@ def main(argv=None):
         return 0
     try:
         return publish(client_from_env(settings), args.bucket, args.dir, args.workers, deadline_s=args.deadline,
-                       prefix=args.prefix, ignore=tuple(args.ignore_prefix))
+                       prefix=args.prefix, ignore=tuple(args.ignore_prefix), owner=args.layers)
     except Exception as err:  # one line in the run's summary, then a failed step
         print(f"::error::R2 publish stopped: {err}")
         return 1

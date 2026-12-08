@@ -1,22 +1,32 @@
-# Renders SeaWise's radar frames — measured every ten minutes, forecast hourly.
+# Renders SeaWise's measured radar every tick: the measured frames, lightning
+# and the nowcast, published to Cloudflare R2 behind radar.seawiseweather.com.
 #
 # This file belongs in a SEPARATE PUBLIC repository, not in the app repo.
-# Two reasons, both practical:
+# Actions minutes: private repos get 2,000 free minutes a month, and these
+# workflows run every 15 minutes; public repos get unlimited. Nothing private
+# is exposed by making it public. It is a script that reads public-domain NOAA
+# data and writes weather pictures. No app source, no keys.
 #
-#   - Actions minutes. Private repos get 2,000 free minutes a month; a
-#     ten-minute job would eat that in days. Public repos get unlimited.
-#   - GitHub Pages. Free Pages hosting only serves public repos, and Pages is
-#     what puts the frames behind a CDN at no cost.
+# TWO workflows since B-413's fix, this one and forecast.yml, and that is the
+# point. Until then this was ONE workflow, because GitHub Pages took whole
+# sites: a separate forecast workflow would have deployed a site missing the
+# measured frames, and the other way round. So the forecast's render ticks ran
+# inside this run, and this workflow's concurrency group made the next measured
+# run wait behind them: render ticks took 14 to 27 minutes against the
+# 15-minute timer, and the newest measured frame now and then passed the app's
+# 30 minutes (SeaWise B-413: 3 times in 48 hours, 2026-12-04). GitHub Pages is
+# retired (SeaWise D-451: no App Store build since 1.0 (13) and no Android
+# build reads it), so the near forecast, its wind and cloud, and the regional
+# and far tiers' starts moved to forecast.yml, with a concurrency group of its
+# own. This run keeps only what the measured radar needs, and its first job
+# starts forecast.yml: the forecast runs beside it, never ahead of it in line.
 #
-# Nothing private is exposed by making it public. It is a script that reads
-# public-domain NOAA data and writes weather pictures. No app source, no keys.
-#
-# ONE workflow, not two, and that is not a tidiness choice. A Pages deploy
-# replaces the whole site, so a separate measured job and forecast job would
-# each publish a site missing the other's frames — whichever finished last
-# would win and the other half of the timeline would vanish until its next
-# run. Everything is rendered into one `public/` directory and deployed
-# together.
+# One R2 bucket, two publishers. Each owns its own folders (layers.py:
+# observed/, lightning/ and nowcast/ here; the root's forecast, wind/ and
+# cloud/ there; the regional and far tiers under their own prefixes), and
+# publish_r2.py --layers lists, puts, deletes and checks only those, so
+# neither ever deletes or puts back the other's keys (test_publish_r2,
+# test_workflow).
 #
 # `public/` is CARRIED IN THE ACTIONS CACHE, not committed. It used to be
 # committed, which is how the run kept its state between ticks — and it grew
@@ -26,18 +36,15 @@
 # which reaches GitHub's limits in under a week and never comes back down,
 # because git keeps every version of a file that changes every hour.
 #
-# The cache holds exactly the state the run needs and nothing historical. If
-# it is ever evicted the job re-renders, as it does for a missing frame; but
-# that is more than one slower run (SeaWise C-168). Until batch 13 (B-346) the
-# measured deploy handed Pages a site with no forecast until deploy-full, and
-# R2's size guard held R2's last copy, measured frames included, until the
-# site regrew past half the bucket. Now a site missing any layer is never
-# deployed to Pages (site_check.py; Pages keeps its last whole site), and R2
-# takes what the site has and holds every layer it lacks (publish_r2.py). And a
-# save that fails only warns, so a run can start from an older carry;
-# publish_r2.py and the forecast job's carry check keep that from taking a
-# newer set away (B-331). Nothing here is source: the scripts live in git, the
-# pictures do not.
+# The cache holds exactly the state the run needs and nothing historical: here
+# the measured frames, lightning and the nowcast (keys helmcast-radar-...);
+# forecast.yml carries its own (helmcast-forecast-...). If it is ever evicted
+# the job re-renders the window, as it does for a missing frame; but that is
+# more than one slower run (SeaWise C-168). R2 takes what the site has and
+# holds every layer it lacks (publish_r2.py, B-346). And a save that fails only
+# warns, so a run can start from an older carry; publish_r2.py keeps that from
+# taking a newer set away (B-331). Nothing here is source: the scripts live in
+# git, the pictures do not.
 #
 # Setup is in ../README.md.
 name: SeaWise radar
@@ -46,39 +53,30 @@ on:
   schedule:
     # Every ten minutes, matching the measured timeline's own step. MRMS
     # publishes a frame every two minutes; there is no point pulling faster
-    # than the app can show.
+    # than the app can show. GitHub's own schedule fires far less often than
+    # this (B-204); the outside timer starts this workflow every 15 minutes
+    # (D-169), by dispatch.
     - cron: "*/10 * * * *"
   workflow_dispatch:
 
-# One at a time. Two overlapping runs would race to commit the same frames.
+# One at a time. Two overlapping runs would race on the same carry and the same
+# R2 folders. GitHub keeps one waiting run per group: a start that arrives
+# while another waits cancels the waiting one (L-375). With the forecast out of
+# this group a run is the measured half alone, about 6 to 10 minutes, so a
+# start rarely waits at all.
 #
-# Two jobs and two deploys since 2026-09-02 (B-20). The measured frames are
-# rendered and published first, a few minutes into the run; the forecast,
-# wind and cloud follow from the same files and publish again. Before
-# this the measured frames waited for everything else and went live ~15 minutes
-# old, so for a third to half of every cycle the app rightly refused them as
-# past 30 minutes and drew NOAA's tiles instead. The second job starts from the
-# first job's files, not from the live site, so it can never republish older
-# measured frames over fresher ones; and its deploy waits for the first.
-#
-# The nowcast has a job of its own between them since B-20's renderer half
-# (2026-10-26). It took 137 to 285 seconds (median 219, 58 runs on
-# 2026-10-26) inside the measured job, ahead of the measured publish, so every
-# measured frame and the lightning index went live that much older. Now the
-# measured half publishes as soon as it is drawn; the nowcast job takes its
-# files, draws the projection and publishes again to R2 (r2-nowcast), and the
-# forecast job takes the nowcast job's files. GitHub Pages gets the nowcast
-# with deploy-full: a third Pages deploy would be one more chance of the stuck
-# deploy that once held the run's lock and froze both hosts (B-238), and Pages
-# serves only builds up to 1.0 (12).
+# The measured frames are rendered and published first, a few minutes into the
+# run; the nowcast follows from the same files in a job of its own (B-20: it
+# took 137 to 285 seconds inside the measured job, ahead of the measured
+# publish, so every measured frame went live that much older) and publishes
+# again. Each job starts from the job before it's files, never from the live
+# site, so it can never republish older measured frames over fresher ones.
 concurrency:
   group: helmcast-radar
   cancel-in-progress: false
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 # Every job runs on ubuntu-24.04 by name, never ubuntu-latest. GitHub begins
 # moving ubuntu-latest to Ubuntu 26 on 2026-10-19 (its notice in this
@@ -86,17 +84,42 @@ permissions:
 # proven on 24.04 (image 20260927.320.1 on 2026-10-04), and a change under it
 # is a change made on someone else's schedule. Move it deliberately, after
 # watching a run.
+#
+# The actions are the majors that run on Node.js 24: GitHub's notice on every
+# run before B-413's fix named checkout@v4, setup-python@v5, cache@v4,
+# upload-artifact@v4 and download-artifact@v4 as Node.js 20 actions forced onto
+# Node.js 24 (read 2026-12-08), and each new version's action.yml says node24.
 jobs:
+  # The near forecast's own workflow, started at the top of every tick so it
+  # runs beside the measured half, never in this group's line (B-413). It needs
+  # nothing from this run: it carries its own files. A start replaced while it
+  # waits behind a long render is GitHub's one-waiting-run rule (L-375), and the
+  # next tick starts it again; a failed start leaves this run green and the
+  # forecast as R2 has it, and the next tick asks again. The token can read
+  # the repository and start workflows, the pair the forecast job's own
+  # dispatches have always held; no checkout, no Python.
+  start-forecast:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Start the forecast's workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REF: ${{ github.ref_name }}
+        run: gh workflow run forecast.yml --ref "$REF"
+
   measured:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
-    # "false" when this run's site lacks a layer (B-346): deploy-measured then leaves Pages its last whole site.
-    outputs:
-      whole: ${{ steps.whole.outputs.whole }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -109,24 +132,36 @@ jobs:
       # one — a fixed key would be written once and never updated again.
       # GitHub evicts these least-recently-used against its own 10 GB
       # allowance, so the history bounds itself instead of accumulating.
+      # forecast.yml's carries are named helmcast-forecast-..., which this
+      # prefix never matches.
       - name: Restore the published frames
         id: restore
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: public
           key: helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: helmcast-radar-
 
-      # Said in the run's summary, so an empty restore is seen when it happens (B-346); the site checks before each
-      # Pages deploy and publish_r2.py act on what the site holds, not on this.
+      # Said in the run's summary, so an empty restore is seen when it happens (B-346); publish_r2.py acts on what
+      # the site holds, not on this.
       - name: Say so when the restore found nothing
         if: steps.restore.outputs.cache-matched-key == ''
-        run: echo "::warning::the cache restore found no carry; this run starts from nothing. Pages keeps its last whole site until a site holds every layer; R2 takes the measured frames and holds the rest (SeaWise B-346)"
+        run: echo "::warning::the cache restore found no carry; this run draws the measured window from nothing. R2 takes the measured frames and holds the nowcast it lacks (SeaWise B-346)"
+
+      # The first run after the split restores the last carry of the one
+      # workflow before it, which held every layer: the forecast's files go
+      # here, so this cache never carries them. Every run after holds only
+      # these layers already, and this says so.
+      - name: Keep only the measured radar's layers
+        continue-on-error: true
+        run: python -I -S layers.py --dir public --keep measured
 
       # Measured radar, every run. Cheap: one or two new frames per run,
-      # about 1.5 MB in and 400 KB out each.
+      # about 1.5 MB in and 400 KB out each. The tests are the code this
+      # workflow runs; forecast.yml runs the forecast's, so a fault in the
+      # forecast's code can no longer stop the measured radar.
       - name: Unit tests for the renderer maths
-        run: python -m unittest test_cells test_nowcast test_render test_steps test_gate test_far test_far_gate test_prune test_workflow test_coverage_mask test_carry_check test_site_check test_canada test_lightning
+        run: python -m unittest test_cells test_nowcast test_render test_steps test_prune test_workflow test_coverage_mask test_canada test_lightning test_layers
 
       - name: Render measured frames
         run: python observed.py --out public/observed
@@ -137,11 +172,9 @@ jobs:
       # whole thirty-minute window three times over — the same reuse the radar
       # frames already get.
       #
-      # It writes into the same `public/` as the radar, and is deliberately in
-      # THIS workflow rather than its own. A Pages deploy replaces the whole
-      # site: a separate lightning job would publish a site with no radar in
-      # it, and the radar job would then publish one with no lightning, each
-      # wiping the other every few minutes.
+      # It writes into the same `public/` as the radar, and is in the measured
+      # radar's workflow: the app reads both at once, and lightning is as
+      # urgent as the frames.
       #
       # A failure here must not take the radar down with it. Lightning is one
       # layer; the frames are the screen.
@@ -155,57 +188,25 @@ jobs:
       - name: Prune measured frames the timeline can no longer reach, an hour after
         run: python prune.py --dir public/observed --keep-newer-than 180
 
-      # Carried forward three times a run: here, so a failed nowcast or
-      # forecast job still leaves the next run a fresh measured set to
-      # restore; after the nowcast; and after the forecast. `restore-keys`
-      # picks the newest, whichever that is.
+      # Carried forward twice a run: here, so a failed nowcast job still
+      # leaves the next run a fresh measured set to restore; and after the
+      # nowcast. `restore-keys` picks the newest, whichever that is.
       - name: Carry the frames to the next run (measured)
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: public
           key: helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}-measured
 
-      # Handed to the nowcast job (and to the forecast job when the nowcast
-      # job fails) as files, never re-read from the live site: Pages takes a
-      # moment to serve a new deploy, and a job that restored the previous
-      # site would republish older measured frames over these.
-      - name: Hand the files to the forecast job
-        uses: actions/upload-artifact@v4
+      # Handed on as files, never re-read from the live site: R2's edge takes a
+      # moment to serve a new manifest, and a job that read the previous one
+      # would republish older measured frames over these.
+      - name: Hand the files to the nowcast job and the R2 copies
+        uses: actions/upload-artifact@v7
         with:
           name: public-after-measured
           path: public
           retention-days: 1
           if-no-files-found: error
-
-      # A site missing a layer is never handed to Pages (B-346): after an empty
-      # restore this site has no forecast, cloud, wind or nowcast yet. The
-      # artifact is still packed, for r2-measured, which holds what it lacks.
-      # Python runs isolated (-I) and without site (-S), as the carry check.
-      - name: Check the site is whole
-        id: whole
-        continue-on-error: true
-        run: python -I -S site_check.py --dir public
-
-      - name: Publish the measured half
-        uses: actions/upload-pages-artifact@v3
-        with:
-          name: pages-measured
-          path: public
-
-  deploy-measured:
-    needs: measured
-    # Not when the site lacks a layer (B-346): Pages keeps its last whole site, and deploy-full mends it once a
-    # site is whole. "!= 'false'", so a check that broke never holds Pages back.
-    if: needs.measured.outputs.whole != 'false'
-    runs-on: ubuntu-24.04
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
-    steps:
-      - id: deploy
-        uses: actions/deploy-pages@v4
-        with:
-          artifact_name: pages-measured
 
   # Extrapolated measured radar for the next two hours (D-64), after the
   # measured half has gone out (B-20). nowcast.py reads its two MRMS frames
@@ -219,9 +220,9 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -230,7 +231,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Take the files from the measured job
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: public-after-measured
           path: public
@@ -244,307 +245,48 @@ jobs:
       - name: Prune projected frames the timeline can no longer reach, an hour after
         run: python prune.py --dir public/nowcast --keep-newer-than 70
 
-      # Carried here too, so a failed forecast job still leaves the next run
-      # this nowcast and the set its prune is keeping.
+      # Carried here too, so the next run restores this nowcast and the set
+      # its prune is keeping.
       - name: Carry the frames to the next run (nowcast)
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: public
           key: helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}-nowcast
 
-      - name: Hand the files to the forecast job
-        uses: actions/upload-artifact@v4
+      - name: Hand the files to the R2 copy
+        uses: actions/upload-artifact@v7
         with:
           name: public-after-nowcast
           path: public
           retention-days: 1
           if-no-files-found: error
 
-      # Packed as Pages packs a site, for r2-nowcast alone; never deployed to Pages.
-      - name: Publish the measured half with the nowcast
-        uses: actions/upload-pages-artifact@v3
-        with:
-          name: pages-nowcast
-          path: public
-
-  forecast:
-    # After the nowcast job, from its files; from the measured job's when the
-    # nowcast job itself failed, so the forecast still goes out (B-20).
-    needs: [measured, nowcast]
-    if: ${{ !cancelled() && needs.measured.result == 'success' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    # actions: write for two steps, the dispatches of the regional and far tiers'
-    # workflows (and read, for the carry check's look at the cache list).
-    permissions:
-      contents: read
-      actions: write
-    # "true" when this run drew a new forecast and no carry of it landed (B-331):
-    # deploy-full then keeps it off GitHub Pages.
-    outputs:
-      carry-lost: ${{ steps.lost.outputs.lost }}
-      # "false" when this run's full site lacks a layer (B-346): deploy-full then leaves Pages its last whole site.
-      whole: ${{ steps.whole.outputs.whole }}
-    steps:
-      # The write token is for the two dispatch steps and the carry checks (B-331) alone, which read GH_TOKEN; kept out
-      # of `.git/config`, so the renderer and its pinned packages never run with it readable (build 7's renderer
-      # reader, N-6.1). The carry checks run Python with -I -S, so no installed package's .pth file runs there.
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-
-      - name: Install
-        run: pip install -r requirements.txt
-
-      - name: Take the files from the nowcast job
-        if: needs.nowcast.result == 'success'
-        uses: actions/download-artifact@v4
-        with:
-          name: public-after-nowcast
-          path: public
-
-      - name: Take the files from the measured job, the nowcast job having failed
-        if: needs.nowcast.result != 'success'
-        uses: actions/download-artifact@v4
-        with:
-          name: public-after-measured
-          path: public
-
-      - name: Render forecast frames when NOMADS has a newer run
-        id: forecast
-        # The decision is gate.py's (radar build 7, item 11a; B-263): a newer
-        # complete run, a short published set, a changed layout or colour
-        # rule renders; the same run whole skips; NOMADS down skips. Until
-        # build 7 the gate here re-rendered whenever the published run was
-        # over 90 minutes old, which the newest complete run always is, so
-        # three ticks in four redrew the run already live.
-        #
-        # gate.py writes the run it chose to hrrr-run.txt (this step) and to
-        # GITHUB_ENV (the wind and cloud steps), so all three come from one run.
-        run: |
-          if python gate.py --manifest public/manifest.json --run-file hrrr-run.txt
-          then
-            HRRR_RUN="$(cat hrrr-run.txt 2>/dev/null)" python render.py --out public
-            # Announced rather than inferred. The step succeeds either way —
-            # it is an if/then/else in shell — so `outcome == success` is true
-            # even when nothing was rendered, and gating wind on that would
-            # have pulled 35 MB every ten minutes to republish identical files.
-            echo "rendered=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "forecast manifest is current; skipping"
-            echo "rendered=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      # The forecast's regional tier (radar build 7, item 11) renders in a
-      # workflow of its own, started here with the run this job rendered, so
-      # both come from one run and the tier lands minutes after the forecast.
-      # Its 432 pictures in this job would push the run past the 15-minute
-      # slot; the outside timer starts only this workflow (D-169).
-      - name: Start the regional tier's workflow for the same run
-        if: steps.forecast.outputs.rendered == 'true'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REF: ${{ github.ref_name }}
-        run: gh workflow run forecast-regional.yml --ref "$REF" -f run="$(cat hrrr-run.txt)"
-
-      # Wind vectors, only when the forecast frames were re-rendered — both
-      # come from the same HRRR run, so re-pulling wind on a tick that skipped
-      # the forecast would download 35 MB to republish identical files.
-      #
-      # continue-on-error for the same reason as lightning: wind is one layer,
-      # the radar frames are the screen.
-      - name: Render wind vectors with the forecast
-        if: steps.forecast.outputs.rendered == 'true'
-        continue-on-error: true
-        run: python wind.py --out public/wind
-
-      # Cloud cover, on the same gate and for the same reason as wind: it
-      # comes from the run the forecast frames came from.
-      - name: Render cloud cover with the forecast
-        if: steps.forecast.outputs.rendered == 'true'
-        continue-on-error: true
-        run: python cloud.py --out public/cloud
-
-      # The far tier (SeaWise D-447: the twelve-hour view's leads f09:15 to f15, and
-      # wind and cloud f07 to f15) renders in a workflow of its own,
-      # forecast-far.yml, never in this one: this workflow's group holds the next
-      # timer start until every job of a run has ended, and its render ticks
-      # already run past the 15-minute slot (B-413). Its last files (f15) land 7 to
-      # 12 minutes after f09, this job's last lead, so it is started by a check on
-      # every tick, not with this job's render: does R2's far manifest need drawing
-      # by gate.decide's own test, and (asked only then) has NOMADS the near run's
-      # f15 (far_gate.py)? forecast-far.yml asks again at its start. The check
-      # holds no token; the dispatch step holds it and runs no Python. Each is
-      # bounded at two minutes and continue-on-error, so a failed or slow check
-      # starts nothing and holds this job back two minutes at most; a slow check
-      # that still says draw, then a slow dispatch, four (seconds on a normal
-      # tick).
-      - name: Ask whether the far tier needs drawing
-        id: far
-        continue-on-error: true
-        timeout-minutes: 2
-        run: python far_gate.py --near-manifest public/manifest.json
-
-      - name: Start the far tier's workflow for the near tier's run
-        if: steps.far.outputs.draw == 'true'
-        continue-on-error: true
-        timeout-minutes: 2
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REF: ${{ github.ref_name }}
-          RUN: ${{ steps.far.outputs.run }}
-        run: gh workflow run forecast-far.yml --ref "$REF" -f run="$RUN"
-
-      # A forecast name's stamp is its publication (render.py `_PUB`), and the gate
-      # publishes about once an hour, so a window of 60 removed the previous set in
-      # the very run that replaced it (the build reader, 2026-10-13). 135 is one
-      # publication interval at its longest seen (75 minutes) plus the hour a phone
-      # may still hold the previous manifest.
-      #
-      # Cloud and wind (B-282): their names carry the publication's stamp too, and
-      # their sets are kept 135 minutes from when the next set replaced them, not
-      # from their own stamp, so a long gap between publishes never deletes the set
-      # just replaced. The names from before B-282 carried no stamp; they are kept
-      # until the first stamped set has been standing 135 minutes, then go.
-      #
-      # The radar's own forecast frames, the same from replacement (B-293): timed
-      # from their own stamp, a gap of 135 minutes or more between forecast
-      # publishes deleted the set just replaced in the run that replaced it. A
-      # render that fails part-way leaves no newer set to be timed from: this job
-      # stops there and its carry step does not run.
-      - name: Prune forecast frames the timeline can no longer reach, an hour after they are replaced
-        run: |
-          python prune.py --dir public --keep-newer-than 135 --from-replacement
-          python prune.py --dir public/cloud --keep-newer-than 135 --from-replacement --unstamped-as-old-as-stamped
-          python prune.py --dir public/wind --keep-newer-than 135 --from-replacement --unstamped-as-old-as-stamped
-
-      - name: Carry the frames to the next run
-        uses: actions/cache/save@v4
-        with:
-          path: public
-          key: helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}-full
-
-      # actions/cache/save only warns when a save fails (B-331). The next run
-      # would then restore the carry before this one, and its measured deploy
-      # would hand Pages a site without the forecast drawn here, under phones
-      # holding its manifest. So the carry is looked up by its exact key and
-      # saved once more when it is not there; when neither landed and this run
-      # drew a new forecast, Pages keeps its site this run (deploy-full) and the
-      # next run draws the forecast again. R2 still gets this run's site:
-      # publish_r2.py never takes R2 back to an older state. A check that cannot
-      # ask GitHub counts as landed, and both checks are continue-on-error, so a
-      # broken check can never keep the forecast off Pages. The checks hold the
-      # job's write token, so Python runs isolated (-I) and without site (-S): no
-      # installed package's .pth file runs beside it (the promise-check reader's N4).
-      # carry_check.py needs the standard library alone.
-      - name: Check the carry landed
-        id: carried
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python -I -S carry_check.py --repo "${{ github.repository }}" --key "helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}-full"
-
-      - name: Carry the frames again, the first carry not found
-        if: steps.carried.outputs.found == 'false'
-        uses: actions/cache/save@v4
-        with:
-          path: public
-          key: helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}-full-again
-
-      - name: Check the second carry landed
-        id: carried-again
-        if: steps.carried.outputs.found == 'false'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python -I -S carry_check.py --repo "${{ github.repository }}" --key "helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}-full-again"
-
-      - name: Keep a new forecast no carry holds off GitHub Pages
-        id: lost
-        if: steps.carried-again.outputs.found == 'false' && steps.forecast.outputs.rendered == 'true'
-        run: |
-          echo "::error::Neither carry of this run's new forecast landed: GitHub Pages keeps its site until the next run draws the forecast again; R2 gets it now (SeaWise B-331)"
-          echo "lost=true" >> "$GITHUB_OUTPUT"
-
-      # The same check as the measured job's (B-346): a full site still lacking
-      # a layer (the forecast, wind or cloud not drawn since an empty restore,
-      # NOMADS down) never goes to Pages.
-      - name: Check the site is whole
-        id: whole
-        continue-on-error: true
-        run: python -I -S site_check.py --dir public
-
-      - name: Publish everything
-        uses: actions/upload-pages-artifact@v3
-        with:
-          name: pages-full
-          path: public
-
-  deploy-full:
-    # After the measured deploy, never before it: this site is a superset of
-    # that one, and Pages serves whichever deploy landed last.
-    #
-    # Said outright since the nowcast job (B-20): a job with no `if:` is
-    # skipped when any job before it failed, the nowcast job included, and a
-    # failed nowcast must not cost Pages the forecast.
-    #
-    # And after a failed measured deploy too (B-330): this site is a superset of
-    # that one and newer, so it mends it; until then a GitHub 500 on the measured
-    # deploy (run 40339049980) left Pages a whole cycle behind. Not after a
-    # cancelled one, which may still be landing. Not when the carry of a new
-    # forecast was lost (B-331, the forecast job's carry check).
-    #
-    # After a measured deploy skipped because its site lacked a layer (B-346):
-    # this site may be whole, and it mends Pages then. Not when this site lacks
-    # a layer itself: Pages keeps its last whole site.
-    needs: [forecast, deploy-measured]
-    if: ${{ !cancelled() && needs.forecast.result == 'success' && needs.forecast.outputs.carry-lost != 'true' && needs.forecast.outputs.whole != 'false' && (needs.deploy-measured.result == 'success' || needs.deploy-measured.result == 'failure' || needs.deploy-measured.result == 'skipped') }}
-    runs-on: ubuntu-24.04
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
-    steps:
-      - id: deploy
-        uses: actions/deploy-pages@v4
-        with:
-          artifact_name: pages-full
-
-  # The same two sites copied into Cloudflare R2 behind radar.seawiseweather.com
-  # (SeaWise D-199), which the app reads from 1.1. GitHub Pages stays the host
-  # for every build that reads it, so these jobs are kept apart from it: each
-  # starts only after its Pages artifact exists, neither is ever needed by a
-  # deploy, and a failure in either leaves the run green (continue-on-error) with
-  # an error line in its summary. Each publishes exactly what its Pages deploy
-  # publishes, by unpacking the same artifact. publish_r2.py holds the order:
-  # frames, then manifests, then deletes, stopping at the first failure; a
-  # delete R2 throttles is left for the next run with a warning (B-332). It
-  # never takes R2 back to an older state, whatever the cache handed this run
-  # (B-331): a layer whose pointer R2 holds newer is left as it is, and a
-  # delete never takes what the prune would keep, judged on R2's own listing.
-  # And a layer the site lacks is held as R2 has it (B-346), so after an empty
-  # restore r2-measured publishes the new measured frames at once.
-  # One cost remains: runs go one at a time, so the next run starts after these
-  # finish. Normally that is under a minute after deploy-full; with R2 slow or
-  # down the script's deadline and these timeouts hold it to a few minutes.
+  # The measured half copied into Cloudflare R2 behind radar.seawiseweather.com
+  # (SeaWise D-199), the radar's one host since GitHub Pages was retired
+  # (D-451). A failure leaves the run green (continue-on-error) with an error
+  # line in its summary. publish_r2.py holds the order: frames, then manifests,
+  # then deletes, stopping at the first failure; a delete R2 throttles is left
+  # for the next run with a warning (B-332). It never takes R2 back to an older
+  # state, whatever the cache handed this run (B-331): a layer whose pointer R2
+  # holds newer is left as it is, and a delete never takes what the prune would
+  # keep, judged on R2's own listing. A layer the site lacks is held as R2 has
+  # it (B-346). `--layers measured`: only observed/, lightning/ and nowcast/,
+  # never forecast.yml's keys or the tiers' (layers.py, B-413).
+  # The next run starts after these finish; with R2 slow or down the script's
+  # deadline and these timeouts hold it to a few minutes.
   r2-measured:
     needs: measured
     runs-on: ubuntu-24.04
     # Short on purpose: the next run waits for this one (publish_r2.py, top).
     timeout-minutes: 4
     continue-on-error: true
-    # Reads its own repo and this run's artifacts; never Pages or the OIDC token.
+    # Reads its own repo and this run's artifacts.
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -554,16 +296,13 @@ jobs:
         run: pip install -r requirements-r2.txt
 
       - name: Unit tests for the R2 publisher
-        run: python -m unittest test_publish_r2
+        run: python -m unittest test_publish_r2 test_layers
 
-      - name: Take the measured half as Pages got it
-        uses: actions/download-artifact@v4
+      - name: Take the measured half
+        uses: actions/download-artifact@v8
         with:
-          name: pages-measured
-          path: artifact
-
-      - name: Unpack it
-        run: mkdir site && tar -xf artifact/artifact.tar -C site
+          name: public-after-measured
+          path: site
 
       - name: Publish the measured half to R2
         # The write keys reach this step alone, not checkout, pip or the tests.
@@ -571,24 +310,27 @@ jobs:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: python publish_r2.py --dir site --ignore-prefix forecast-regional/ --ignore-prefix forecast-far/
+        run: python publish_r2.py --dir site --layers measured
 
   # The measured half with the new nowcast (B-20), after the measured copy:
-  # this site is a superset of that one. Only R2 gets this stage (above).
+  # this site is a superset of that one. When the nowcast job failed it copies
+  # the measured job's files instead, a second chance for a measured publish
+  # that failed, as the full copy gave it until B-413's fix (it copied the
+  # measured frames again with the forecast).
   r2-nowcast:
-    needs: [nowcast, r2-measured]
-    if: ${{ !cancelled() && needs.nowcast.result == 'success' }}
+    needs: [measured, nowcast, r2-measured]
+    if: ${{ !cancelled() && needs.measured.result == 'success' }}
     runs-on: ubuntu-24.04
     # Short on purpose: the next run waits for this one (publish_r2.py, top).
     timeout-minutes: 4
     continue-on-error: true
-    # Reads its own repo and this run's artifacts; never Pages or the OIDC token.
+    # Reads its own repo and this run's artifacts.
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -598,13 +340,18 @@ jobs:
         run: pip install -r requirements-r2.txt
 
       - name: Take the measured half and the nowcast
-        uses: actions/download-artifact@v4
+        if: needs.nowcast.result == 'success'
+        uses: actions/download-artifact@v8
         with:
-          name: pages-nowcast
-          path: artifact
+          name: public-after-nowcast
+          path: site
 
-      - name: Unpack it
-        run: mkdir site && tar -xf artifact/artifact.tar -C site
+      - name: Take the measured half, the nowcast job having failed
+        if: needs.nowcast.result != 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: public-after-measured
+          path: site
 
       - name: Publish the measured half and the nowcast to R2
         # The write keys reach this step alone, not checkout, pip or the tests.
@@ -612,47 +359,4 @@ jobs:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: python publish_r2.py --dir site --ignore-prefix forecast-regional/ --ignore-prefix forecast-far/
-
-  r2-full:
-    # After the nowcast copy and the measured copy, never before them, as
-    # deploy-full follows deploy-measured: this site is a superset of both.
-    # It still runs when either failed or was skipped, so one bad publish is
-    # mended by the next.
-    needs: [forecast, r2-nowcast]
-    if: ${{ !cancelled() && needs.forecast.result == 'success' }}
-    runs-on: ubuntu-24.04
-    # Short on purpose: the next run waits for this one (publish_r2.py, top).
-    timeout-minutes: 4
-    continue-on-error: true
-    # Reads its own repo and this run's artifacts; never Pages or the OIDC token.
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements-r2.txt
-
-      - name: Install
-        run: pip install -r requirements-r2.txt
-
-      - name: Take everything as Pages got it
-        uses: actions/download-artifact@v4
-        with:
-          name: pages-full
-          path: artifact
-
-      - name: Unpack it
-        run: mkdir site && tar -xf artifact/artifact.tar -C site
-
-      - name: Publish everything to R2
-        # The write keys reach this step alone, not checkout, pip or the tests.
-        env:
-          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: python publish_r2.py --dir site --ignore-prefix forecast-regional/ --ignore-prefix forecast-far/
+        run: python publish_r2.py --dir site --layers measured

@@ -1,6 +1,6 @@
 """Whether the far tier needs drawing, and for which run (SeaWise 12-hour radar, D-447; plan section 3.3).
 
-Asked every tick by radar.yml's forecast job, after the near tier's own render, and asked again by
+Asked every tick by forecast.yml's forecast job, after the near tier's own render, and asked again by
 forecast-far.yml at its own start, so a second start for the same run (two ticks, one queued behind the
 other) draws nothing twice. The decision is `decide_far`, pure; `check` gathers its inputs through the
 network functions it is given; both are pinned by `test_far_gate.py`, and `main` only wires them up.
@@ -47,8 +47,9 @@ import gate
 # The far manifest could not be read (not a 404): nothing is decided on it.
 UNREADABLE = object()
 
-# Short: radar.yml's forecast job waits for this check, and the next run of the measured radar waits for
-# that job (B-413). Per socket wait, not per request; the bound that holds is the step's own two minutes.
+# Short: forecast.yml's forecast job waits for this check, and the next forecast run waits for that job (the
+# measured radar no longer does, B-413's fix). Per socket wait, not per request; the bound that holds is the step's
+# own two minutes.
 TIMEOUT_S = 10
 
 
