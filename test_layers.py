@@ -137,6 +137,10 @@ class KeepOnlyTests(unittest.TestCase):
         with contextlib.redirect_stdout(printed):
             self.assertEqual(l.main(["--dir", root, "--keep", "measured"]), 0)
         self.assertIn("holds only the measured layers", printed.getvalue())
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            self.assertEqual(l.main(["--dir", os.path.join(root, "absent"), "--keep", "forecast"]), 0)
+        self.assertIn("is not there", printed.getvalue(), "an empty restore is not a folder holding only its layers")
 
     def test_a_tidy_that_breaks_warns_and_still_succeeds(self):
         # The runner then keeps the extra files; publish_r2.py --layers never publishes them (test_publish_r2).

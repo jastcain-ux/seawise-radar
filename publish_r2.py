@@ -557,7 +557,7 @@ def arguments(argv=None):
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--deadline", type=float, default=DEADLINE_S, metavar="SECONDS",
                     help=f"stop before the next stage past this many seconds (default {DEADLINE_S}, the main "
-                         "workflow's; the far tier, which nothing waits on, passes 600)")
+                         "workflows'; the far tier, which nothing waits on, passes 600)")
     ap.add_argument("--prefix", default="", help="publish under this key prefix and touch only it (ends in /)")
     ap.add_argument("--ignore-prefix", action="append", default=[], metavar="PREFIX",
                     help="leave keys under this prefix alone (another workflow's); may repeat")

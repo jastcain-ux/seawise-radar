@@ -37,8 +37,11 @@
 # because git keeps every version of a file that changes every hour.
 #
 # The cache holds exactly the state the run needs and nothing historical: here
-# the measured frames, lightning and the nowcast (keys helmcast-radar-...);
-# forecast.yml carries its own (helmcast-forecast-...). If it is ever evicted
+# the measured frames, lightning and the nowcast (keys helmcast-measured-...);
+# forecast.yml carries its own (helmcast-forecast-...). helmcast-radar-... names
+# only the one workflow's carries from before the split, which held every layer:
+# each workflow falls back to them only while it has no carry of its own, so the
+# fallback ends once those are evicted (B-413's build reader). If it is ever evicted
 # the job re-renders the window, as it does for a missing frame; but that is
 # more than one slower run (SeaWise C-168). R2 takes what the site has and
 # holds every layer it lacks (publish_r2.py, B-346). And a save that fails only
@@ -132,15 +135,19 @@ jobs:
       # one — a fixed key would be written once and never updated again.
       # GitHub evicts these least-recently-used against its own 10 GB
       # allowance, so the history bounds itself instead of accumulating.
-      # forecast.yml's carries are named helmcast-forecast-..., which this
-      # prefix never matches.
+      # Its own carries first (helmcast-measured-...); only when there are
+      # none, the newest of the one workflow's from before the split
+      # (helmcast-radar-..., which nothing saves any more). forecast.yml's
+      # carries are named helmcast-forecast-..., which neither prefix matches.
       - name: Restore the published frames
         id: restore
         uses: actions/cache/restore@v6
         with:
           path: public
-          key: helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: helmcast-radar-
+          key: helmcast-measured-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            helmcast-measured-
+            helmcast-radar-
 
       # Said in the run's summary, so an empty restore is seen when it happens (B-346); publish_r2.py acts on what
       # the site holds, not on this.
@@ -150,18 +157,20 @@ jobs:
 
       # The first run after the split restores the last carry of the one
       # workflow before it, which held every layer: the forecast's files go
-      # here, so this cache never carries them. Every run after holds only
-      # these layers already, and this says so.
+      # here, so this cache never carries them. Every run after restores its
+      # own carry, which holds only these layers, and this says so.
       - name: Keep only the measured radar's layers
         continue-on-error: true
         run: python -I -S layers.py --dir public --keep measured
 
       # Measured radar, every run. Cheap: one or two new frames per run,
-      # about 1.5 MB in and 400 KB out each. The tests are the code this
-      # workflow runs; forecast.yml runs the forecast's, so a fault in the
-      # forecast's code can no longer stop the measured radar.
+      # about 1.5 MB in and 400 KB out each. The tests are the measured code's
+      # and the code it shares with the forecast (render, cells, prune). The
+      # forecast's own (its gates, the far tier, the carry check) and the
+      # workflow files' pins run in forecast.yml and before every push, so a
+      # fault there no longer stops this job.
       - name: Unit tests for the renderer maths
-        run: python -m unittest test_cells test_nowcast test_render test_steps test_prune test_workflow test_coverage_mask test_canada test_lightning test_layers
+        run: python -m unittest test_cells test_nowcast test_render test_steps test_prune test_coverage_mask test_canada test_lightning test_layers
 
       - name: Render measured frames
         run: python observed.py --out public/observed
@@ -195,7 +204,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: public
-          key: helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}-measured
+          key: helmcast-measured-${{ github.run_id }}-${{ github.run_attempt }}-measured
 
       # Handed on as files, never re-read from the live site: R2's edge takes a
       # moment to serve a new manifest, and a job that read the previous one
@@ -251,7 +260,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: public
-          key: helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}-nowcast
+          key: helmcast-measured-${{ github.run_id }}-${{ github.run_attempt }}-nowcast
 
       - name: Hand the files to the R2 copy
         uses: actions/upload-artifact@v7

@@ -69,8 +69,10 @@ are the repository's.
 deployed from another workflow would have published a site without the measured
 frames. Render ticks then ran 14 to 27 minutes against the 15-minute timer, and
 the measured radar waited behind them, now and then past the app's 30 minutes
-(B-413). GitHub Pages was retired and its site taken down (SeaWise D-451: no App
-Store build since 1.0 (13) and no Android build read it), which freed the split.
+(B-413). GitHub Pages was retired (SeaWise D-451: no App Store build since 1.0
+(13) and no Android build read it), which freed the split. Its last site is taken
+down by hand, a repository setting, in the same sitting as the push that brought
+the split live, so no reader is left with frozen pictures.
 
 **One bucket, two publishers.** Each owns its own folders (`layers.py`):
 `radar.yml` `observed/`, `lightning/` and `nowcast/`; `forecast.yml` the files in
@@ -82,12 +84,14 @@ manifest back (`test_publish_r2.OwnersOfOneBucket` pins each exclusion). A key
 under a folder nobody owns is left alone by both.
 
 **Two caches.** Each workflow carries its own folder between runs in the
-Actions cache: `helmcast-radar-…` the measured layers, `helmcast-forecast-…` the
-forecast's. Neither prefix matches the other's keys; `forecast.yml` falls back
-to `helmcast-radar-` only when it has no carry of its own. So the first runs
-after the split restore the one workflow's last carry, which holds every layer,
-and `layers.py --keep` drops the other workflow's half of it before anything is
-drawn.
+Actions cache: `helmcast-measured-…` the measured layers, `helmcast-forecast-…`
+the forecast's. Neither prefix matches the other's keys. `helmcast-radar-…`
+names only the one workflow's carries from before the split, which held every
+layer, and nothing saves under it any more: each workflow falls back to it only
+while it has no carry of its own. So the first runs after the split restore the
+one workflow's last carry, `layers.py --keep` drops the other workflow's half of
+it before anything is drawn, and once those old carries are evicted an empty
+restore is said again.
 
 ## Rules that are not negotiable
 

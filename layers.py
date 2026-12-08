@@ -20,9 +20,9 @@ deliberate (a new layer is never taken by a publish that forgot it); retiring a 
 
 `publish_r2.py --layers measured|forecast` lists, puts, deletes and checks only that owner's keys, and drops from the
 site any file another owner holds (said as a warning). This script's `--keep` does the same to a carried folder
-before a run draws into it: the measured workflow's cache restores the last carry of the one workflow before the
-split (which held every layer), and the forecast's first run falls back to that same carry; each keeps only its own
-layers, so neither carries the other's files for ever. It always exits 0 and the step is continue-on-error: a broken
+before a run draws into it: while a workflow has no carry of its own (its first run after the split), its restore
+falls back to the last carry of the one workflow before the split (`helmcast-radar-…`, which held every layer); each
+keeps only its own layers of it, so neither carries the other's files for ever. It always exits 0 and the step is continue-on-error: a broken
 tidy only leaves extra files on the runner, which `publish_r2.py` never publishes.
 """
 import argparse
@@ -31,7 +31,8 @@ import shutil
 import sys
 
 # Owner -> the folders it publishes, "" standing for the files in the site's root. One fact, used by publish_r2.py and
-# by the tidy below; test_layers pins it against publish_r2.KEEP_RULES and the workflows' prune lines.
+# by the tidy below; test_layers pins it against publish_r2.KEEP_RULES, and test_workflow (KeepRuleTests) against
+# each workflow's prune lines.
 OWNERS = {
     "measured": ("observed/", "lightning/", "nowcast/"),
     "forecast": ("", "wind/", "cloud/"),
@@ -85,6 +86,8 @@ def main(argv=None):
     if removed:
         said = ", ".join(f"{folder or 'the root'} ({n} files)" for folder, n in sorted(removed.items()))
         print(f"kept only the {args.keep} layers in {args.dir}; removed another workflow's {said} (SeaWise B-413)")
+    elif not os.path.isdir(args.dir):
+        print(f"{args.dir} is not there (the restore found nothing): nothing to keep or remove")
     else:
         print(f"{args.dir} holds only the {args.keep} layers")
     return 0

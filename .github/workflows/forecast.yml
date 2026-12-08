@@ -23,11 +23,14 @@
 #
 # Its own carry in the Actions cache (helmcast-forecast-...): the forecast's
 # folder as the last run left it, so the gate can tell a current run from a new
-# one and the prune keeps a replaced set an hour (B-293). Its first run after
-# the split falls back to the last carry of the one workflow before it
-# (helmcast-radar-...), which held the forecast too, and keeps only the
-# forecast's layers of it; with nothing at all it draws the newest run from
-# scratch, and R2 keeps its forecast until then (B-346).
+# one and the prune keeps a replaced set an hour (B-293). While it has no carry
+# of its own (its first run after the split) it falls back to the newest carry
+# of the one workflow before it (helmcast-radar-..., which held the forecast
+# too and which nothing saves any more; radar.yml's own are
+# helmcast-measured-...), and keeps only the forecast's layers of it. Once those
+# old carries are evicted the fallback finds nothing: with no carry at all it
+# draws the newest run from scratch, says so, and R2 keeps its forecast until
+# then (B-346).
 #
 # Setup is in ../README.md.
 name: SeaWise radar, near forecast
@@ -74,8 +77,9 @@ jobs:
 
       # The forecast's folder from its last run. The key rolls every run, and
       # `restore-keys` takes the newest of this workflow's carries; only when
-      # there is none, the newest of radar.yml's, which until the split held
-      # the forecast too (the next step keeps only the forecast's layers of it).
+      # there is none, the newest of the one workflow's from before the split,
+      # which held the forecast too (the next step keeps only the forecast's
+      # layers of it). radar.yml saves under helmcast-measured-..., never here.
       - name: Restore the published forecast
         id: restore
         uses: actions/cache/restore@v6
@@ -127,6 +131,7 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           REF: ${{ github.ref_name }}
         run: gh workflow run forecast-regional.yml --ref "$REF" -f run="$(cat hrrr-run.txt)"
 
@@ -171,6 +176,7 @@ jobs:
         timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           REF: ${{ github.ref_name }}
           RUN: ${{ steps.far.outputs.run }}
         run: gh workflow run forecast-far.yml --ref "$REF" -f run="$RUN"

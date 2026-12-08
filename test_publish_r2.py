@@ -172,7 +172,8 @@ class PublishSafety(unittest.TestCase):
 
     def test_a_layer_missing_from_the_site_is_held_as_r2_has_it(self):
         # B-346, replacing "dropped as Pages drops it": no step deletes a layer's folder, so a missing one means a
-        # site regrowing from an empty restore, and Pages keeps its last whole site too (site_check.py).
+        # site regrowing from an empty restore. (Pages kept its last whole site too, through site_check.py, until
+        # GitHub Pages was retired, D-451.)
         wind = {f"wind/c-wind-{i:04d}.png": b"w" for i in range(150)}
         bucket = FakeBucket(dict(BASE, **wind, **{"wind/manifest.json": b'{"generatedAt": "2026-11-02T20:00:00Z"}'}))
         files = dict(BASE, **{f"observed/n-{i:04d}.png": b"m" for i in range(150)})
@@ -976,6 +977,34 @@ class OwnersOfOneBucket(unittest.TestCase):
         self.assertIn(b"15:05", bucket.objects["observed/manifest.json"], "the measured publish's 15:05 stands")
         self.assertNotIn("observed/gulf-east-20261208T1250Z-r1.png", bucket.objects)
         self.assertTrue(any("does not own" in l for l in lines), lines)
+
+    def test_an_older_carry_never_takes_r2_back_under_either_owner(self):
+        # B-331 as each workflow now publishes (the build reader's note 7): a site restored from an older carry holds
+        # pointers older than R2's. Every layer of the owner's is held as R2 has it: nothing put, nothing deleted.
+        before = r2_before_the_split()
+        stale_forecast = {
+            "manifest.json": manifest("2026-12-08T13:10:00Z", ["gulf-east-refc-0015-20261208T1310Z.png"]),
+            "gulf-east-refc-0015-20261208T1310Z.png": b"gulf-east-refc-001520261208T1310Z",
+            "wind/manifest.json": manifest("2026-12-08T13:12:00Z", ["national-wind-0060-20261208T1110Z.png"]),
+            "wind/national-wind-0060-20261208T1110Z.png": b"wind/national-wind-006020261208T1110Z",
+            "cloud/manifest.json": manifest("2026-12-08T13:12:00Z", ["national-cloud-0060-20261208T1110Z.png"]),
+            "cloud/national-cloud-0060-20261208T1110Z.png": b"cloud/national-cloud-006020261208T1110Z",
+        }
+        stale_measured = {
+            "observed/manifest.json": manifest("2026-12-08T14:00:00Z", ["gulf-east-20261208T1350Z-r1.png"]),
+            "observed/gulf-east-20261208T1350Z-r1.png": b"measured 13:50",
+            "lightning/index.json": json.dumps({"generatedAt": "2026-12-08T14:00:00Z", "cells": []}).encode(),
+            "nowcast/manifest.json": manifest("2026-12-08T14:02:00Z", ["gulf-east-20261208T1400Z.png"]),
+            "nowcast/gulf-east-20261208T1400Z.png": b"nowcast 14:00",
+        }
+        for owner, files in (("forecast", stale_forecast), ("measured", stale_measured)):
+            with self.subTest(owner=owner):
+                bucket = FakeBucket(before)
+                code, lines = self.publish(bucket, files, owner)
+                self.assertEqual(code, 0, lines)
+                self.assertEqual(bucket.objects, before, "R2 exactly as it was")
+                self.assertEqual([c for c in bucket.calls if c[0] in ("put", "delete")], [])
+                self.assertTrue(any("B-331" in l for l in lines), lines)
 
     def test_a_forecast_site_without_its_manifest_publishes_nothing(self):
         bucket = FakeBucket(r2_before_the_split())

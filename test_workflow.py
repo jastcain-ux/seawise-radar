@@ -247,21 +247,22 @@ class MeasuredWorkflowTests(unittest.TestCase):
         self.assertEqual(run_lines(keep["text"]), ["python -I -S layers.py --dir public --keep measured"])
         self.assertIn("continue-on-error: true", keep["text"], "a broken tidy never stops the measured radar")
 
-    def test_the_measured_cache_is_its_own_family(self):
+    def test_the_measured_cache_is_its_own_family_falling_back_only_to_the_one_workflows_carries(self):
         measured = self.jobs["measured"]["text"]
-        self.assertIn("key: helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}\n", measured)
-        self.assertIn("restore-keys: helmcast-radar-\n", measured)
-        self.assertIn("key: helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}-measured\n", measured)
-        self.assertIn("key: helmcast-radar-${{ github.run_id }}-${{ github.run_attempt }}-nowcast\n",
+        self.assertIn("key: helmcast-measured-${{ github.run_id }}-${{ github.run_attempt }}\n", measured)
+        self.assertIn("restore-keys: |\n            helmcast-measured-\n            helmcast-radar-\n", measured,
+                      "its own carries first; the one workflow's only when it has none")
+        self.assertIn("key: helmcast-measured-${{ github.run_id }}-${{ github.run_attempt }}-measured\n", measured)
+        self.assertIn("key: helmcast-measured-${{ github.run_id }}-${{ github.run_attempt }}-nowcast\n",
                       self.jobs["nowcast"]["text"])
 
     def test_the_measured_tests_are_the_measured_code_and_never_the_forecasts_alone(self):
         line = next(l for l in self.jobs["measured"]["text"].split("\n") if "python -m unittest" in l).split()
-        for module in ("test_cells", "test_nowcast", "test_render", "test_steps", "test_prune", "test_workflow",
+        for module in ("test_cells", "test_nowcast", "test_render", "test_steps", "test_prune",
                        "test_coverage_mask", "test_canada", "test_lightning", "test_layers"):
             self.assertIn(module, line)
-        for module in ("test_gate", "test_far", "test_far_gate", "test_carry_check", "test_site_check"):
-            self.assertNotIn(module, line, "a fault in the forecast's code must not stop the measured radar")
+        for module in ("test_gate", "test_far", "test_far_gate", "test_carry_check", "test_site_check", "test_workflow"):
+            self.assertNotIn(module, line, "the forecast's own code, and the workflow files' pins, never stop this job")
 
     def test_the_measured_half_publishes_without_waiting_for_the_nowcast(self):
         measured = self.jobs["measured"]
@@ -467,8 +468,9 @@ class FarDispatchTests(unittest.TestCase):
                       "the run reaches the shell through the environment, never pasted into the command")
         self.assertIn("REF: ${{ github.ref_name }}", self.start["text"], "and the branch name too")
 
-    def test_every_dispatch_takes_the_branch_through_the_environment(self):
-        # No value of GitHub's pasted into a dispatch's shell line (the re-check reader's note 5).
+    def test_every_dispatch_takes_the_branch_and_the_repository_through_the_environment(self):
+        # No value of GitHub's pasted into a dispatch's shell line (the re-check reader's note 5); the repository named
+        # outright, so no dispatch leans on a checkout's git remote (the B-413 build reader's note 3).
         regional = self.steps[self.names.index("Start the regional tier's workflow for the same run")]
         start_forecast = steps_of(jobs_of(RADAR)["start-forecast"]["text"])[0]
         for step in (regional, self.start, start_forecast):
@@ -476,6 +478,7 @@ class FarDispatchTests(unittest.TestCase):
             self.assertNotIn("${{", run, step["name"])
             self.assertIn('--ref "$REF"', run, step["name"])
             self.assertIn("REF: ${{ github.ref_name }}", step["text"], step["name"])
+            self.assertIn("GH_REPO: ${{ github.repository }}", step["text"], step["name"])
 
     def test_the_dispatch_replayed(self):
         for draw, started in (("true", True), ("false", False), ("", False), ("TRUE", True)):
@@ -500,12 +503,15 @@ class TwoWorkflowsTests(unittest.TestCase):
             m = re.search(r"restore-keys: (?:\|\n((?:            \S+\n)+)|(\S+)\n)", text)
             restores[path] = ([l.strip() for l in m.group(1).split("\n") if l.strip()] if m and m.group(1)
                               else [m.group(2)] if m else [])
-        self.assertEqual(restores[RADAR], ["helmcast-radar-"])
+        self.assertEqual(restores[RADAR], ["helmcast-measured-", "helmcast-radar-"])
         self.assertEqual(restores[FORECAST], ["helmcast-forecast-", "helmcast-radar-"])
         for path, keys in saves.items():
             for key in keys:
                 firsts = [other for other, prefixes in restores.items() if prefixes and key.startswith(prefixes[0])]
                 self.assertEqual(firsts, [path], f"{path} saves {key}")
+                # Nothing saves under the one workflow's old prefix any more, so both fallbacks end once its carries
+                # are evicted, and "the restore found nothing" can fire again (the build reader's S1).
+                self.assertFalse(key.startswith("helmcast-radar-"), f"{path} saves {key}")
         # The fallback reaches radar.yml's carries only, never the tiers'.
         for key in saves[REGIONAL]:
             self.assertFalse(key.startswith("helmcast-"), key)

@@ -13,7 +13,7 @@ Two questions, and the far tier is drawn only when both answer yes:
    cell layout or a changed colour rule, so a restyle that redraws the near tier redraws the far tier
    too. The far manifest is read from R2 past the edge cache (a fresh query, as the app's `freshQuery()`
    asks), never from a cache. Asked first: about three ticks in four the set is current, and then NOMADS
-   is not asked at all, so its slowness stays off the main workflow's path.
+   is not asked at all, so its slowness stays off the forecast job's path.
 2. **Has NOMADS published the run's last far files?** `wrfsubhf15` (leads 14:15 to 14:45) and
    `wrfsfcf15` (f15: the radar's last lead, and wind and cloud). f15 lands 7 to 12 minutes after f09,
    the near tier's last lead (measured 2026-12-04, the plan's section 2), so the far job cannot start
